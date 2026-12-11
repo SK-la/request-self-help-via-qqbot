@@ -578,10 +578,10 @@ class Store:
             received_at=_parse_iso(row["received_at"]),
             attempts=row["attempts"],
             last_error=row["last_error"],
-            approval_mode=row["approval_mode"] if "approval_mode" in row.keys() else "",
-            branch_name=row["branch_name"] if "branch_name" in row.keys() else "",
-            worktree_path=row["worktree_path"] if "worktree_path" in row.keys() else "",
-            base_sha=row["base_sha"] if "base_sha" in row.keys() else "",
+            approval_mode=row["approval_mode"],
+            branch_name=row["branch_name"],
+            worktree_path=row["worktree_path"],
+            base_sha=row["base_sha"],
         )
 
     def _migrate(self) -> None:
