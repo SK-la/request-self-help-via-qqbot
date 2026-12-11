@@ -27,12 +27,14 @@ from qq_codex_bridge.parse import (
 )
 from qq_codex_bridge.policy import can_append, can_approve, can_view, is_owner, owner_is_configured
 from qq_codex_bridge.prompts import implement_prompt, refine_prompt
-from qq_codex_bridge.replies import FileReply, chunk_bug_text, format_codex_reply
+from qq_codex_bridge.replies import FileReply, chunk_bug_text, format_codex_reply, ticket_label
 from qq_codex_bridge.store import Store, utc_now
 from qq_codex_bridge.worktree import WorkspaceBlocked, WorkspaceBusy, WorkspaceFailed
 
 _HELP = (
-    "新开工单请写明类型和标题，例如：功能 连打判定，或 bug 谱面偏移。\n"
+    "新开工单请写明类型和标题，例如：新功能 连打判定，改进 判定音效，或 bug 谱面偏移。\n"
+    "新功能会只读细化，并按计划模式给出实现计划，不改代码。改进沿用原来的功能需求细化。\n"
+    "原来的写法仍然有效，细化方式和改进相同：功能、功能需求、feature request、feature、feat、需求、fr。\n"
     "补充时必须带上工单号，例如 #12 补充复现步骤。没有工单号的群消息不会进入任何工单。\n"
     "同一个人可以有多张工单，只能用工单号区分。\n"
     "实现只能由所有者批准，并且要写成下面三种之一：\n"
@@ -41,7 +43,8 @@ _HELP = (
     "批准 #12，在新工作树开pr"
 )
 _PRIVATE_HELP = (
-    "私聊不会新开工单。新工单请在群里 @ 我。\n"
+    "私聊不会新开工单。新工单请在群里 @ 我，例如：新功能 连打判定，改进 判定音效，或 bug 谱面偏移。\n"
+    "新功能按计划模式只读细化。改进沿用原来的功能需求细化。原来的功能等写法仍然有效，细化方式和改进相同。\n"
     "查看：查看 #12。列表会列出所有群的工单。\n"
     "补充必须带上工单号，例如 #12 补充复现步骤。没有工单号的私聊不会写入任何工单。\n"
     "实现只能由所有者批准，并且要写成下面三种之一：\n"
@@ -49,6 +52,12 @@ _PRIVATE_HELP = (
     "批准 #12，开pr\n"
     "批准 #12，在新工作树开pr"
 )
+_INVALID_EXAMPLE = {
+    "new_feature": "新功能 连打判定",
+    "improvement": "改进 判定音效",
+    "feature": "功能 连打判定",
+    "bug": "bug 谱面偏移",
+}
 _APPROVED = {
     "fixed": "已批准 #{ticket_id}。将在固定工作树里实现并提交，不新建工作树，也不开拉取请求。",
     "pr": "已批准 #{ticket_id}。将在固定工作树里新建分支，实现并提交后开拉取请求，不新建工作树。",
@@ -116,7 +125,7 @@ class Bridge:
                 return []
             return [self._create(message, command)]
         if isinstance(command, InvalidCreate):
-            return [self._say(message, "请在类型后面写上标题。例如：功能 连打判定")]
+            return [self._say(message, _invalid_create(command.kind))]
         if isinstance(command, AppendCommand):
             return self._append(message, command)
         if isinstance(command, ApproveCommand):
@@ -392,7 +401,7 @@ class Bridge:
 
     def _create(self, message: GroupMessage, command: CreateCommand) -> Delivery:
         ticket, _job = self.store.create_ticket(
-            kind="feature" if command.kind == "feature" else "bug",
+            kind=command.kind,
             topic=command.topic,
             description=command.description,
             submitter_openid=message.sender_openid,
@@ -400,10 +409,12 @@ class Bridge:
             source_msg_id=message.message_id,
             received_at=message.received_at,
         )
-        label = "功能需求" if ticket.kind == "feature" else "缺陷"
+        label = ticket_label(ticket.kind)
+        plan = "这次只读细化按计划模式给出实现计划。\n" if ticket.kind == "new_feature" else ""
         return self._say(
             message,
             f"已创建工单 #{ticket.id}（{label}：{ticket.topic}）。\n"
+            f"{plan}"
             f"补充请 @ 我并写上 #{ticket.id}。实现需要所有者发送：批准 #{ticket.id}",
         )
 
@@ -492,7 +503,7 @@ class Bridge:
             return [self._say(message, f"没有找到工单 #{command.ticket_id}。")]
         if not can_view(message.sender_openid, ticket, self.owner_openid):
             return [self._say(message, f"不能查看 #{ticket.id}。")]
-        label = "功能需求" if ticket.kind == "feature" else "缺陷"
+        label = ticket_label(ticket.kind)
         lines = [
             f"#{ticket.id} {label} {ticket.topic}",
             f"状态：{ticket.status}",
@@ -513,7 +524,7 @@ class Bridge:
             return self._say(message, "当前没有工单。")
         lines = []
         for ticket in tickets:
-            line = f"#{ticket.id} {ticket.kind} {ticket.topic} [{ticket.status}]"
+            line = f"#{ticket.id} {ticket_label(ticket.kind)} {ticket.topic} [{ticket.status}]"
             if message.channel == "c2c":
                 line = f"{line} 群 {ticket.group_openid}"
             lines.append(line)
@@ -571,6 +582,11 @@ class Bridge:
 
 def _addresses_ticket(command: object) -> bool:
     return isinstance(command, (AppendCommand, ApproveCommand, UnclearApproval, ViewCommand, AmbiguousCommand))
+
+
+def _invalid_create(kind: str) -> str:
+    example = _INVALID_EXAMPLE.get(kind, "新功能 连打判定")
+    return f"请在类型后面写上标题。例如：{example}"
 
 
 def _bootstrap_whoami(sender_openid: str) -> str:

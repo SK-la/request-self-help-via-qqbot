@@ -65,7 +65,17 @@ def test_owner_private_chat_uses_the_same_commands(tmp_path):
     help_reply = bridge.handle(c2c(OWNER, "帮助", mid="help"))
     assert "批准 #12，开pr" in help_reply[0].text
     assert "批准 #12，在新工作树开pr" in help_reply[0].text
+    assert "新功能" in help_reply[0].text
+    assert "改进" in help_reply[0].text
+    assert "细化方式和改进相同" in help_reply[0].text
     assert help_reply[0].channel == "c2c"
+
+    before_new = len(bridge.store.list_tickets_any_group())
+    private_new = bridge.handle(c2c(OWNER, "新功能 不要在私聊开单", mid="no-new"))
+    private_improve = bridge.handle(c2c(OWNER, "改进 不要在私聊开单", mid="no-improve"))
+    assert "没有写入任何工单" in private_new[0].text
+    assert "没有写入任何工单" in private_improve[0].text
+    assert len(bridge.store.list_tickets_any_group()) == before_new
 
     before = len(bridge.store.list_tickets_any_group())
     chat = bridge.handle(c2c(OWNER, "功能 不要写入别人的工单", mid="chat"))

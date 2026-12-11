@@ -11,6 +11,11 @@ home directory when that flag is set, and can also create one if the model
 calls its worktree tool. ``features.worktrees=false`` turns the tool off on
 builds that still honor the flag. The working directory is the checkout the
 service prepared, not a new worktree per ticket.
+
+Plan mode is not a flag on ``codex exec``. ``/plan`` is an interactive slash
+command, and current ``exec`` rejects a collaboration-mode switch. A new-feature
+ticket stays ``--sandbox read-only``; the refine prompt is what asks Codex to
+plan instead of implement.
 """
 
 from __future__ import annotations

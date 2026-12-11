@@ -1,6 +1,6 @@
 # QQ Codex Bridge
 
-A Windows bot that collects feature requests and bug reports from a QQ group and forwards each one to the [Codex CLI](https://github.com/openai/codex) on that PC. The configured owner can also run the owner commands in a private chat with the bot.
+A Windows bot that collects new-feature requests, improvements, and bug reports from a QQ group and forwards each one to the [Codex CLI](https://github.com/openai/codex) on that PC. The configured owner can also run the owner commands in a private chat with the bot.
 
 Anyone can run it. The QQ bot credentials, the owner's QQ identity, the groups, the Codex API key, and the target repository all come from configuration. Nothing in the program is pinned to one person's machine.
 
@@ -29,10 +29,23 @@ Copy `config.example.json` to `config.json`. `config.json` is gitignored. `--che
 People talk to the bot by @ it. Say the type and the topic together:
 
 ```text
-功能 连打判定
+新功能 连打判定
+改进 判定音效
 bug 谱面偏移
-feature request: adjustable timing window
 ```
+
+`新功能` opens a new-feature ticket. Its Codex refinement stays read-only and answers in plan mode: a decision-complete plan, not an implementation. `改进` opens an improvement to existing behavior and keeps the previous feature-request refinement, also read-only. `bug` is unchanged.
+
+Older feature wording still opens a ticket. It is stored as kind `feature` and refined the same way as `改进`, not in plan mode:
+
+| Wording | Stored kind | Refinement |
+| --- | --- | --- |
+| `新功能`, `新功能需求`, `new feature`, `new feature request`, `new-feature` | `new_feature` | read-only, plan mode by prompt |
+| `改进`, `改进需求`, `improvement`, `improve` | `improvement` | read-only, previous feature-request prompt |
+| `功能`, `功能需求`, `feature request`, `feature`, `feat`, `需求`, `fr` | `feature` | same as `改进` |
+| `bug`, `bug报告`, `错误报告`, `缺陷`, `故障` | `bug` | unchanged |
+
+The QQ group command panel is set in the bot console, not in this repository. A button that fills `功能 ` should be replaced by two buttons that fill `新功能 ` and `改进 `, including the trailing space.
 
 The bot answers with a new ticket id, such as `#12`. A later message enters that ticket only when it includes that id, for example `#12 补充复现步骤`. A group message with no ticket id is not written into any ticket. One person can hold several tickets; the id is the only way to choose among them.
 
@@ -77,6 +90,8 @@ The configured owner can talk to the bot in a QQ private chat, without adding it
 - a supplement that names the ticket, such as `#12 补充复现步骤`
 - the three approval forms: `批准 #12`, `批准 #12，开pr`, and `批准 #12，在新工作树开pr`
 
+`帮助` names `新功能`, `改进`, and the older `功能` aliases. Those older aliases stay kind `feature` and use the same refinement as `改进`. Typing `新功能` or `改进` in a private chat does not open a ticket.
+
 `列表` shows tickets from every group, with that group's openid on each line. `查看`, a supplement, and an approval find the ticket by id, including a ticket that was opened in another group. Only the configured owner's openid counts for approval. The placeholder `YOUR_OWNER_OPENID` never counts.
 
 A private message from the owner that does not name a ticket id is a conversation with the bot. It does not create a ticket, and it is not written into someone else's ticket. Creating a ticket still happens in a group, by @ the bot.
@@ -105,6 +120,8 @@ codex exec --sandbox read-only -C <fixed-worktree> ...
 codex exec --sandbox read-only -C <fixed-worktree> ... resume <that-ticket-session>
 ```
 
+`新功能` uses that same read-only invocation. Current `codex exec` has no plan-mode flag. `/plan` is an interactive slash command, and OpenAI has not exposed plan mode on `exec` (a draft `--collaboration-mode plan` switch was not merged). The bridge does not pass a flag the CLI would reject. For a `new_feature` ticket the refine prompt adds Codex plan mode: answer with a decision-complete plan, do not implement, and do not leave the read-only sandbox. A supplement on that ticket stays in plan mode. After the owner approves, the implementation prompt tells Codex that plan mode has ended. `改进` and the older `功能` aliases do not get that extra instruction.
+
 Before each refinement the bot fetches `git_remote` and moves the fixed worktree to `git_remote/git_branch` (default `origin/master`). Fetch updates the remote-tracking ref only. The clone at `codex.repo_path` is not checked out, reset, or cleaned. The fixed worktree is moved only when that keeps existing work: a dirty tree, a merge, or a detached commit that is not on any branch stops the sync and is left as it is. A clean checkout can move back to the remote branch, including away from a local branch, because that branch still holds its commits. The bridge holds a lock for the whole Codex run, so another ticket cannot fetch or move the fixed worktree while that run is using it. One bridge process already runs one Codex job at a time; the lock is what stops a second attempt from touching the same checkout.
 
 The follow-up puts `--sandbox` before `resume`, and also sets `sandbox_mode="read-only"`, so a looser default on the PC cannot widen a saved read-only session. The bot also sets `approval_policy="never"` so the unattended process does not wait on a terminal prompt. The sandbox is what blocks writes. This is not full access.
@@ -123,7 +140,7 @@ Every Codex reply includes the ticket id.
 
 Bug tickets are posted as group text, including when the conclusion is longer than 500 characters. A conclusion longer than 1800 characters is split into several text messages. Each part repeats the ticket id. Bugs are not turned into files.
 
-Feature tickets of 500 characters or fewer are posted as text. Above 500 characters, the bot uploads a Markdown file (`ticket-12.md`) and sends a short caption that also contains the ticket id. The count is Unicode code points (`len` of the text), not UTF-8 bytes. A 500-character Chinese reply is 1500 bytes and still goes out as text. Counting bytes would push ordinary Chinese plans into files.
+New-feature, improvement, and legacy feature tickets of 500 characters or fewer are posted as text. Above 500 characters, the bot uploads a Markdown file (`ticket-12.md`) and sends a short caption that also contains the ticket id. The count is Unicode code points (`len` of the text), not UTF-8 bytes. A 500-character Chinese reply is 1500 bytes and still goes out as text. Counting bytes would push ordinary Chinese plans into files.
 
 A private-chat file uses the C2C upload, `POST /v2/users/{user_openid}/files`, with the same JSON body as a group file (`file_type` 4 and base64 `file_data`). The returned `file_info` is only valid in that private chat, so it is never sent to a group. The direct upload limit is 5MB. If the file is larger than that, or the upload or the media message fails, the bridge sends the Markdown as text parts in the private chat instead. Each part includes the ticket id, using the same split as a long bug conclusion.
 
@@ -224,4 +241,4 @@ A short network drop uses the gateway resume frame (saved session id and sequenc
 .\.venv\Scripts\python -m pytest
 ```
 
-The tests cover ticket isolation, owner-only approval, the three approval forms, the fixed worktree sync, read-only Codex until approval, bug text versus feature files, owner commands in a private chat, and private messages from anyone else being ignored. They do not call QQ, Codex, or GitHub. Git runs against temporary repositories.
+The tests cover ticket isolation, owner-only approval, the three approval forms, the fixed worktree sync, read-only Codex until approval, plan-mode wording on `新功能` only, bug text versus feature files, owner commands in a private chat, and private messages from anyone else being ignored. They do not call QQ, Codex, or GitHub. Git runs against temporary repositories.

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
-TicketKind = Literal["feature", "bug"]
+TicketKind = Literal["new_feature", "improvement", "feature", "bug"]
 TicketStatus = Literal["refining", "approved", "implementing", "implemented"]
 JobKind = Literal["refine", "implement"]
 JobStatus = Literal["pending", "running", "done", "failed"]

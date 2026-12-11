@@ -9,10 +9,22 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from qq_codex_bridge.models import TicketKind
 from qq_codex_bridge.textutil import normalize_message
 
+# 新功能 is the only kind whose refinement prompt is plan mode.
+# 改进 is the current feature-request refinement. Legacy 功能 aliases stay on
+# kind "feature" and use that same refinement, so old commands keep working.
+_NEW_FEATURE_KEYS = ("新功能需求", "new feature request", "new feature", "new-feature", "新功能")
+_IMPROVEMENT_KEYS = ("改进需求", "improvement", "improve", "改进")
 _FEATURE_KEYS = ("功能需求", "feature request", "feature", "feat", "功能", "需求", "fr")
 _BUG_KEYS = ("bug报告", "错误报告", "缺陷", "故障", "bug")
+_CREATE_GROUPS: tuple[tuple[TicketKind, tuple[str, ...]], ...] = (
+    ("new_feature", _NEW_FEATURE_KEYS),
+    ("improvement", _IMPROVEMENT_KEYS),
+    ("feature", _FEATURE_KEYS),
+    ("bug", _BUG_KEYS),
+)
 _TICKET_ID = re.compile(
     r"(?:工单\s*[#＃]\s*|ticket\s*[#＃]\s*|[#＃]|工单\s*|ticket\s+)(\d+)",
     re.IGNORECASE,
@@ -46,14 +58,14 @@ _HELP = re.compile(r"^(?:帮助|help|[?？])\s*$", re.IGNORECASE)
 
 @dataclass(frozen=True)
 class CreateCommand:
-    kind: str
+    kind: TicketKind
     topic: str
     description: str
 
 
 @dataclass(frozen=True)
 class InvalidCreate:
-    kind: str
+    kind: TicketKind
 
 
 @dataclass(frozen=True)
@@ -171,22 +183,20 @@ def parse_command(text: str) -> Command:
 
 
 def _match_create(message: str) -> CreateCommand | InvalidCreate | None:
-    feature = _split_keyword(message, _FEATURE_KEYS)
-    bug = _split_keyword(message, _BUG_KEYS)
-    if feature is None and bug is None:
+    best_len = -1
+    kind: TicketKind | None = None
+    rest: str | None = None
+    for candidate, keys in _CREATE_GROUPS:
+        matched_rest = _split_keyword(message, keys)
+        if matched_rest is None:
+            continue
+        matched_len = _matched_key_length(message, keys)
+        if matched_len > best_len:
+            best_len = matched_len
+            kind = candidate
+            rest = matched_rest
+    if kind is None or rest is None:
         return None
-    if feature is not None and bug is not None:
-        # "bug" is shorter than some feature keys; the caller tries both and
-        # the longer successful prefix wins via the lengths below.
-        feature_len = _matched_key_length(message, _FEATURE_KEYS)
-        bug_len = _matched_key_length(message, _BUG_KEYS)
-        if bug_len > feature_len:
-            feature = None
-        else:
-            bug = None
-    kind = "feature" if feature is not None else "bug"
-    rest = feature if feature is not None else bug
-    assert rest is not None
     if not rest:
         return InvalidCreate(kind=kind)
     topic_line, separator, remainder = rest.partition("\n")

@@ -24,6 +24,21 @@ def test_threshold_counts_characters_not_bytes():
     assert isinstance(overflow, FileReply)
 
 
+def test_new_feature_and_improvement_use_the_same_file_threshold():
+    short = format_codex_reply("new_feature", 4, "案" * 500)
+    assert isinstance(short, TextReply)
+    new_feature = format_codex_reply("new_feature", 4, "案" * 501)
+    assert isinstance(new_feature, FileReply)
+    assert new_feature.filename == "ticket-4.md"
+    assert new_feature.caption.startswith("#4 新功能的回复有 501 个字符")
+    improvement = format_codex_reply("improvement", 5, "案" * 501)
+    assert isinstance(improvement, FileReply)
+    assert improvement.caption.startswith("#5 改进的回复有 501 个字符")
+    legacy = format_codex_reply("feature", 6, "案" * 501)
+    assert isinstance(legacy, FileReply)
+    assert legacy.caption.startswith("#6 功能需求的回复有 501 个字符")
+
+
 def test_bug_conclusions_stay_text_past_500_characters():
     body = "结" * 600
     reply = format_codex_reply("bug", 7, body)

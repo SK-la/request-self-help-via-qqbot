@@ -1,4 +1,4 @@
-from qq_codex_bridge.parse import AppendCommand, CreateCommand, parse_command
+from qq_codex_bridge.parse import AppendCommand, CreateCommand, InvalidCreate, parse_command
 from tests.support import ALICE, BOB, GROUP, OWNER, T0, drain, make_bridge, say
 
 
@@ -122,4 +122,52 @@ def test_parser_requires_an_explicit_topic_and_id():
     assert isinstance(parse_command("#12 补充"), AppendCommand)
     assert parse_command("from scratch please").text == "from scratch please"
     assert not isinstance(parse_command("bugfix the menu"), CreateCommand)
+    assert not isinstance(parse_command("features of the menu"), CreateCommand)
     assert parse_command("\u200b功能 连打").topic == "连打"
+
+
+def test_new_feature_and_improvement_keywords_keep_legacy_feature_aliases():
+    new_feature = parse_command("新功能 连打判定\n希望独立于现有判定")
+    assert isinstance(new_feature, CreateCommand)
+    assert new_feature.kind == "new_feature"
+    assert new_feature.topic == "连打判定"
+    assert "希望独立" in new_feature.description
+
+    english = parse_command("New Feature Request: timing window")
+    assert isinstance(english, CreateCommand)
+    assert english.kind == "new_feature"
+    assert english.topic == "timing window"
+    hyphen = parse_command("new-feature adjustable window")
+    assert isinstance(hyphen, CreateCommand)
+    assert hyphen.kind == "new_feature"
+
+    improvement = parse_command("改进 判定音效")
+    assert isinstance(improvement, CreateCommand)
+    assert improvement.kind == "improvement"
+    assert improvement.topic == "判定音效"
+    longer = parse_command("improvement: shorter hitsound")
+    assert isinstance(longer, CreateCommand)
+    assert longer.kind == "improvement"
+    assert parse_command("改进需求：音效").kind == "improvement"
+
+    legacy = {
+        "功能 连打": "feature",
+        "功能需求 连打": "feature",
+        "feature 连打": "feature",
+        "feat 连打": "feature",
+        "需求 连打": "feature",
+        "fr 连打": "feature",
+        "feature request: window": "feature",
+    }
+    for text, kind in legacy.items():
+        parsed = parse_command(text)
+        assert isinstance(parsed, CreateCommand)
+        assert parsed.kind == kind
+        assert parsed.topic
+
+    assert parse_command("新功能").kind == "new_feature"
+    assert isinstance(parse_command("新功能"), InvalidCreate)
+    assert parse_command("改进：").kind == "improvement"
+    assert isinstance(parse_command("改进："), InvalidCreate)
+    assert parse_command("功能").kind == "feature"
+    assert parse_command("bug 崩溃").kind == "bug"

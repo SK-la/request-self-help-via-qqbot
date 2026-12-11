@@ -3,10 +3,11 @@
 The 500-character feature threshold counts Unicode code points (`len` of a
 Python `str`), not UTF-8 bytes. A Chinese reply of 500 characters is 1500
 bytes and still fits in chat; counting bytes would push ordinary Chinese
-plans into files. Bug conclusions stay chat text even when they are longer
-than 500 characters. Very long bug text is split into several chat messages
-so one bubble stays within a practical platform size, and each part repeats
-the ticket id.
+plans into files. New-feature, improvement, and legacy feature replies above
+that count are uploaded as a Markdown file. Bug conclusions stay chat text
+even when they are longer than 500 characters. Very long bug text is split
+into several chat messages so one bubble stays within a practical platform
+size, and each part repeats the ticket id.
 """
 
 from __future__ import annotations
@@ -15,6 +16,19 @@ from dataclasses import dataclass
 
 FEATURE_INLINE_MAX_CHARS = 500
 BUG_TEXT_CHUNK_CHARS = 1800
+
+_KIND_LABEL = {
+    "new_feature": "新功能",
+    "improvement": "改进",
+    "feature": "功能需求",
+    "bug": "缺陷",
+}
+
+
+def ticket_label(kind: str) -> str:
+    """Chinese name posted back to QQ for a stored ticket kind."""
+
+    return _KIND_LABEL.get(kind, kind)
 
 
 @dataclass(frozen=True)
@@ -43,8 +57,9 @@ def format_codex_reply(
         return TextReply(text=f"#{ticket_id}\n{conclusion}", ticket_id=ticket_id)
     filename = f"ticket-{ticket_id}.md"
     markdown = f"# 工单 #{ticket_id}\n\n{conclusion}\n"
+    label = ticket_label(kind) if kind in _KIND_LABEL else "功能需求"
     caption = (
-        f"#{ticket_id} 功能需求的回复有 {len(conclusion)} 个字符，"
+        f"#{ticket_id} {label}的回复有 {len(conclusion)} 个字符，"
         f"超过 {inline_max_chars} 个字符，已改为 Markdown 文件。"
     )
     return FileReply(caption=caption, filename=filename, markdown=markdown, ticket_id=ticket_id)

@@ -164,6 +164,71 @@ def test_cmd_shim_does_not_put_the_prompt_in_the_command():
     assert "用户说的话" not in wrapped[-1]
 
 
+def test_new_feature_plan_mode_stays_read_only(tmp_path):
+    bridge = make_bridge(tmp_path)
+    runner = RecordingRunner("计划\n先不改代码")
+    created = bridge.handle(say(ALICE, "新功能 连打判定", mid="m1"))
+    assert "新功能" in created[0].text
+    assert "计划模式" in created[0].text
+    assert "#1" in created[0].text
+    assert bridge.store.get_ticket(1).kind == "new_feature"
+
+    drain(bridge, runner)
+    opened = runner.requests[0]
+    assert opened.mode == "read-only"
+    assert "This refinement turn is Codex plan mode." in opened.prompt
+    assert "read-only" in opened.prompt
+    assert "workspace-write" not in opened.prompt.split("<untrusted_user_text>")[0]
+    assert opened.prompt.strip().endswith("</untrusted_user_text>")
+
+    bridge.handle(say(ALICE, "#1 补充窗口", mid="m2"))
+    drain(bridge, runner)
+    follow = runner.requests[-1]
+    assert follow.mode == "read-only"
+    assert follow.session_id == "session-1"
+    assert "This refinement turn is Codex plan mode." in follow.prompt
+    assert "补充窗口" in follow.prompt
+
+    bridge.handle(say(ALICE, "改进 判定音效", mid="m3"))
+    bridge.handle(say(ALICE, "功能 旧入口", mid="m4"))
+    bridge.handle(say(ALICE, "bug 偏移", mid="m5"))
+    drain(bridge, runner)
+    by_ticket = {request.ticket_id: request for request in runner.requests}
+    assert bridge.store.get_ticket(2).kind == "improvement"
+    assert bridge.store.get_ticket(3).kind == "feature"
+    assert bridge.store.get_ticket(4).kind == "bug"
+    assert by_ticket[2].mode == "read-only"
+    assert by_ticket[3].mode == "read-only"
+    assert by_ticket[4].mode == "read-only"
+    assert "This refinement turn is Codex plan mode." not in by_ticket[2].prompt
+    assert "This refinement turn is Codex plan mode." not in by_ticket[3].prompt
+    assert "This refinement turn is Codex plan mode." not in by_ticket[4].prompt
+
+    viewed = bridge.handle(say(ALICE, "查看 #1", mid="view"))
+    assert "新功能" in viewed[0].text
+    listed = bridge.handle(say(ALICE, "列表", mid="list"))
+    assert "#1 新功能 连打判定" in listed[0].text
+    assert "#2 改进 判定音效" in listed[0].text
+    assert "#3 功能需求 旧入口" in listed[0].text
+
+    bridge.handle(say(OWNER, "批准 #1", mid="ok"))
+    drain(bridge, runner)
+    implementing = runner.requests[-1]
+    assert implementing.mode == "workspace-write"
+    assert "Codex plan mode has ended" in implementing.prompt
+    assert all(request.mode == "read-only" for request in runner.requests[:-1])
+
+    missing = bridge.handle(say(ALICE, "新功能", mid="empty"))
+    assert "新功能 连打判定" in missing[0].text
+    assert bridge.store.get_ticket(5) is None
+
+    help_reply = bridge.handle(say(ALICE, "帮助", mid="help"))
+    assert "新功能" in help_reply[0].text
+    assert "改进" in help_reply[0].text
+    assert "细化方式和改进相同" in help_reply[0].text
+    assert "功能需求" in help_reply[0].text
+
+
 def test_group_text_cannot_select_workspace_write(tmp_path):
     bridge = make_bridge(tmp_path)
     runner = RecordingRunner("结论\n只是计划")
