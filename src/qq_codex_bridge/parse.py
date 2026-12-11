@@ -46,6 +46,17 @@ _VIEW = re.compile(
 _LIST = re.compile(r"^(?:列表|list|我的工单)\s*$", re.IGNORECASE)
 _WHOAMI = re.compile(r"^(?:whoami|我是谁)\s*$", re.IGNORECASE)
 _HELP = re.compile(r"^(?:帮助|help|[?？])\s*$", re.IGNORECASE)
+# Destination comes from the owner's words. It does not have to be one exact command.
+_WORKTREE_PR_TEXT = re.compile(
+    r"(?<![不别])在新工作树开\s*(?:个|一个|一下)?\s*pr",
+    re.IGNORECASE,
+)
+_OPEN_PR_TEXT = re.compile(
+    r"(?<![不别])开\s*(?:个|一个|一下)?\s*(?:pr|拉取请求)"
+    r"|open\s+(?:a\s+)?(?:pr|pull\s+request)"
+    r"|pull\s+request",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -177,6 +188,33 @@ def _implementation_body(message: str) -> tuple[str, str]:
     text = _TICKET_ID.sub(" ", text)
     cleaned = [" " if char in _COMMAND_PUNCT else char for char in text]
     return " ".join("".join(cleaned).split()), mode
+
+
+def destination_for_owner_text(text: str) -> str:
+    """Where an owner turn publishes, if Codex changes files.
+
+    ``在新工作树开pr`` is the only wording that creates a worktree. Other
+    wording that asks to open a pull request stays in the fixed worktree.
+    Everything else uses a plain commit in the fixed worktree.
+    """
+
+    if _WORKTREE_PR_TEXT.search(text):
+        return "worktree_pr"
+    if _OPEN_PR_TEXT.search(text) or _DONE_PR.search(text):
+        return "pr"
+    return "fixed"
+
+
+def owner_text_requests_work(text: str) -> bool:
+    """Whether the owner's words ask to implement, not only to discuss.
+
+    Codex still decides on a writable turn. This only chooses the acknowledgement
+    and whether a turn with no workspace record counts as implementation.
+    """
+
+    if isinstance(_approval_command(text), ApproveCommand):
+        return True
+    return destination_for_owner_text(text) != "fixed"
 
 
 def parse_command(text: str) -> Command:

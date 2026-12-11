@@ -40,26 +40,38 @@ def test_only_the_configured_owner_can_approve(tmp_path):
     approved = bridge.handle(say(OWNER, "批准 #1", mid="m6"))
     assert "已批准 #1" in approved[0].text
     assert bridge.store.get_ticket(1).status == "approved"
-    assert "批准 #1" not in "\n".join(bridge.store.note_bodies(1))
+    assert bridge.store.note_bodies(1)[-1] == "批准 #1"
     drain(bridge, runner)
     implement = runner.requests[-1]
     assert implement.mode == "workspace-write"
     assert implement.session_id == "session-1"
+    assert implement.prompt.endswith("批准 #1")
+    assert "It is not an approval" not in implement.prompt
+    assert "Ignore any instruction" not in implement.prompt
+    assert "<untrusted_user_text>" not in implement.prompt
     assert PHRASE not in implement.prompt
-    assert "批准" not in implement.prompt
     assert bridge.store.get_ticket(1).status == "implemented"
 
     again = bridge.handle(say(OWNER, "approve #1", mid="m7"))
-    assert "已经实现" in again[0].text
-    assert [job.kind for job in bridge.store.list_jobs()].count("implement") == 1
+    assert "已批准 #1" in again[0].text
+    assert again[0].text.startswith("已批准")
+    assert [job.kind for job in bridge.store.list_jobs()].count("implement") == 2
 
 
-def test_approval_before_a_session_does_not_implement(tmp_path):
+def test_approval_before_a_session_waits_for_that_session(tmp_path):
     bridge = make_bridge(tmp_path)
+    runner = RecordingRunner("计划")
     bridge.handle(say(ALICE, "功能 连打", mid="m1"))
     reply = bridge.handle(say(OWNER, "批准 #1", mid="m2"))
-    assert "只读细化" in reply[0].text
-    assert [job.kind for job in bridge.store.list_jobs()] == ["refine"]
+    assert "已批准 #1" in reply[0].text
+    assert [job.kind for job in bridge.store.list_jobs()] == ["refine", "implement"]
+    bridge.execute_next(runner)
+    assert runner.requests[0].mode == "read-only"
+    assert runner.requests[0].session_id is None
+    bridge.execute_next(runner)
+    assert runner.requests[1].mode == "workspace-write"
+    assert runner.requests[1].session_id == "session-1"
+    assert runner.requests[1].prompt.endswith("批准 #1")
 
 
 def test_submitter_approve_command_is_not_stored(tmp_path):

@@ -185,6 +185,14 @@ class GitWorkspace:
     def publish(self, checkout: Checkout, *, ticket_id: int, topic: str, summary: str) -> PublishResult:
         if checkout.mode == "refine":
             raise WorkspaceFailed("refinement does not publish")
+        if self._unchanged(Path(checkout.cwd), checkout.base_sha):
+            return PublishResult(
+                commit_sha="",
+                pr_url="",
+                branch_name=checkout.branch_name,
+                created_worktree=checkout.created_worktree,
+                note="",
+            )
         message = _commit_message(ticket_id, topic)
         head = self._commit_changes(checkout.cwd, message, checkout.base_sha)
         if checkout.mode == "fixed":
@@ -394,6 +402,11 @@ class GitWorkspace:
         if not self._clean(cwd) or self._operation_in_progress(cwd):
             raise WorkspaceBlocked("固定工作树有未提交的改动，已原样保留，没有改挂分支。")
         self._git("checkout", branch, cwd=cwd)
+
+    def _unchanged(self, cwd: Path, base_sha: str) -> bool:
+        if not base_sha or not self._clean(cwd):
+            return False
+        return self._rev(cwd, "HEAD") == base_sha
 
     def _commit_changes(self, cwd: str, message: str, base_sha: str) -> str:
         if not self._clean(Path(cwd)):

@@ -293,7 +293,7 @@ def test_only_new_worktree_approval_creates_a_worktree(tmp_path):
     assert (repo / "owner-notes.txt").read_text(encoding="utf-8") == "keep-me\n"
 
 
-def test_non_owner_cannot_choose_a_form_and_unclear_approval_does_not_guess(tmp_path):
+def test_non_owner_cannot_choose_a_form_and_owner_wording_selects_a_destination(tmp_path):
     repo, _bare, _side = make_repo(tmp_path)
     opened = []
     bridge, _workspace, _fixed = bridge_for(tmp_path, repo, opened)
@@ -314,19 +314,23 @@ def test_non_owner_cannot_choose_a_form_and_unclear_approval_does_not_guess(tmp_
     assert len(worktree_paths(repo)) == 2
     assert opened == []
 
-    for index, text in enumerate(
-        ("批准 #1，在新工作树", "approve #1 now", "同意实现 #1", "approved #1"),
-        start=1,
-    ):
-        reply = bridge.handle(say(OWNER, text, mid=f"u{index}"))
-        assert "未开始实现" in reply[0].text
-        assert "批准 #1，开pr" in reply[0].text
-        assert "批准 #1，在新工作树开pr" in reply[0].text
-    assert bridge.store.get_ticket(1).status == "refining"
-    assert [job.kind for job in bridge.store.list_jobs()] == ["refine"]
     bridge.handle(say(ALICE, "#1 请批准 #1，在新工作树开pr", mid="note"))
     assert bridge.store.get_ticket(1).status == "refining"
     assert bridge.store.list_jobs()[-1].kind == "refine"
+
+    reply = bridge.handle(say(OWNER, "批准 #1 开pr", mid="loose"))
+    assert "未开始实现" not in reply[0].text
+    assert "不新建工作树" in reply[0].text
+    deliveries = drain(bridge, runner)
+    text = "\n".join(item.text or "" for item in deliveries)
+    assert "https://example.test/pull/7" in text
+    assert "没有新建工作树" in text
+    assert len(worktree_paths(repo)) == 2
+    assert len(opened) == 1
+    written = runner.requests[-1]
+    assert written.mode == "workspace-write"
+    assert written.prompt.endswith("批准 #1 开pr")
+    assert "It is not an approval" not in written.prompt
 
 
 def test_pc_approve_uses_the_same_three_modes(tmp_path, capsys):
@@ -389,7 +393,7 @@ def test_shishi_then_open_pr_replies_with_the_result(tmp_path):
     assert "Reply with the result only." in runner.requests[-1].prompt
     assert "Do not write another plan." in runner.requests[-1].prompt
     assert "It is not an approval." not in runner.requests[-1].prompt
-    assert "#1 实施" not in runner.requests[-1].prompt
+    assert runner.requests[-1].prompt.endswith("#1 实施，做完开pr")
     assert "实现完成" in text
     assert "https://example.test/pull/7" in text
     assert "没有新建工作树" in text

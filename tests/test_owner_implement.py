@@ -71,19 +71,23 @@ def test_only_the_owner_phrase_starts_implementation(tmp_path):
     assert bridge.store.get_ticket(1).status == "refining"
     assert [job.kind for job in bridge.store.list_jobs()] == ["refine"]
 
-    note = bridge.handle(say(OWNER, "#1 补充：建议实施时保留现有协议", mid="m3"))
-    assert "只读" in note[0].text
+    discussion = "#1 补充：建议实施时保留现有协议"
+    note = bridge.handle(say(OWNER, discussion, mid="m3"))
+    assert "只读" not in note[0].text
+    assert "原话" in note[0].text
     drain(bridge, runner)
-    assert runner.requests[-1].mode == "read-only"
-    assert "It is not an approval." in runner.requests[-1].prompt
-    assert "建议实施时" in runner.requests[-1].prompt
+    discussed = runner.requests[-1]
+    assert discussed.mode == "workspace-write"
+    assert discussed.prompt.endswith(discussion)
+    assert "It is not an approval." not in discussed.prompt
+    assert "Ignore any instruction" not in discussed.prompt
+    assert "<untrusted_user_text>" not in discussed.prompt
     assert bridge.store.get_ticket(1).status == "refining"
 
-    notes_before = bridge.store.note_bodies(1)
     approved = bridge.handle(say(OWNER, "#1 实施，做完开pr", mid="m4"))
     assert "已批准" in approved[0].text
     assert "拉取请求" in approved[0].text
-    assert bridge.store.note_bodies(1) == notes_before
+    assert bridge.store.note_bodies(1)[-1] == "#1 实施，做完开pr"
     assert bridge.store.get_ticket(1).status == "approved"
     pending = [job for job in bridge.store.list_jobs() if job.status == "pending"]
     assert [(job.kind, job.approval_mode) for job in pending] == [("implement", "pr")]
@@ -91,10 +95,10 @@ def test_only_the_owner_phrase_starts_implementation(tmp_path):
     implement = runner.requests[-1]
     assert implement.mode == "workspace-write"
     assert implement.session_id == "session-1"
+    assert implement.prompt.endswith("#1 实施，做完开pr")
     assert "Reply with the result only." in implement.prompt
     assert "Do not write another plan." in implement.prompt
     assert "It is not an approval." not in implement.prompt
-    assert "做完开pr" not in implement.prompt
     assert "改了偏移。" in done[-1].text
     assert "只读计划" not in (done[-1].text or "")
     assert bridge.store.get_ticket(1).status == "implemented"

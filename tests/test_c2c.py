@@ -118,7 +118,7 @@ def test_owner_private_chat_uses_the_same_commands(tmp_path):
     assert modes[3] == ("worktree_pr", "c2c", OWNER)
 
     unclear = bridge.handle(c2c(OWNER, "approve #1 now", mid="unclear"))
-    assert "没有识别" in unclear[0].text
+    assert "已经在实现队列里" in unclear[0].text
     assert unclear[0].channel == "c2c"
     assert bridge.handle(c2c(OWNER, "whoami", mid="w")) == []
 

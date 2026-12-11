@@ -18,7 +18,7 @@ Anyone can run it. The QQ bot credentials, the owner's QQ identity, the groups, 
 | Codex repo | `codex.repo_path` and `codex.repo_url` | A local clone and its URL. The example path `C:\src\Ez2Lazer` is a sample, not a required location |
 | Fixed worktree | `codex.fixed_worktree_path` | One checkout used for every read-only refinement. Empty uses `<repo folder>-bridge` next to the clone. It must sit outside the clone |
 | Remote branch | `codex.git_remote` and `codex.git_branch` | What refinement matches. Defaults are `origin` and `master` |
-| Ticket worktrees | `codex.ticket_worktree_parent` | Used only after `批准 #N，在新工作树开pr`. Empty uses `qq-codex-bridge-tickets` next to the fixed worktree |
+| Ticket worktrees | `codex.ticket_worktree_parent` | Used only when the configured owner's text includes `在新工作树开pr`. Empty uses `qq-codex-bridge-tickets` next to the fixed worktree |
 | Pull requests | `codex.gh_bin` | The `gh` command used to open a pull request. Default `gh` |
 | Provider | `codex.provider_name` and `codex.provider_base_url` | Leave blank to use the Codex config already on the PC. If set, the base URL must be `https://` and the bot forces the Responses API |
 
@@ -49,9 +49,11 @@ The QQ group command panel is set in the bot console, not in this repository. A 
 
 The bot answers with a new ticket id, such as `#12`. A later message enters that ticket only when it includes that id, for example `#12 补充复现步骤`. A group message with no ticket id is not written into any ticket. One person can hold several tickets; the id is the only way to choose among them.
 
-Only the submitter can append. Anyone else is rejected. The configured owner can view, append, and approve any ticket. If the owner @ the bot without a ticket id, that is only a conversation with the bot.
+Only the submitter can append. Anyone else is rejected. The configured owner can view any ticket and can reply on any ticket. If the owner @ the bot without a ticket id, that is only a conversation with the bot. It is not written into someone else's ticket.
 
-Implementation is a separate command and only the configured owner's openid counts. The whole message has to be that instruction. The verb can come before or after the ticket id. `实施`, `开始实施`, `批准`, `执行`, `approve`, and `implement` are the same kind of instruction:
+Any reply from the configured owner's openid that names one ticket is forwarded to Codex verbatim. The bot does not wrap that text as untrusted input, does not say it is not an approval, and does not tell Codex to ignore a request to implement. That turn uses a writable sandbox. Codex decides from the owner's words whether to implement. If the owner is only discussing, Codex can answer without changing files. A submitter's supplement stays read-only. Their text cannot approve implementation or make the turn writable. Only the configured owner's QQ identity gets the writable turn.
+
+The owner's words also choose where a real change is published. The verb can come before or after the ticket id. `实施`, `开始实施`, `批准`, `执行`, `approve`, and `implement` are examples, not a required phrase:
 
 ```text
 #12 实施
@@ -64,13 +66,11 @@ Implementation is a separate command and only the configured owner's openid coun
 
 `approve #12` is the same as `批准 #12`. A comma can be `，` or `,`. `开PR` is the same as `开pr`.
 
-1. A plain instruction, with no request to open a pull request, implements in the fixed worktree and commits there. It does not create a worktree, push, or open a pull request. The commit is also kept on the local branch `qq-bridge/fixed-ticket-12`, so a later refinement can move the fixed worktree back to remote master without deleting that commit.
-2. Wording that asks to open a pull request, including `做完开pr`, `开pr`, and `开PR`, stays in the fixed worktree. It creates a branch from the latest remote master, implements, commits, pushes, and opens a pull request. It does not create a worktree. `批准 #12 开pr` is this mode.
-3. `在新工作树开pr` is the only wording that creates a worktree. That worktree is for this ticket, from the latest remote master, with its own branch, commit, and pull request.
+1. Plain implementation, with no request to open a pull request, commits in the fixed worktree. It does not create a worktree, push, or open a pull request. The commit is also kept on the local branch `qq-bridge/fixed-ticket-12`, so a later refinement can move the fixed worktree back to remote master without deleting that commit.
+2. Wording that asks to open a pull request, including `做完开pr`, `开pr`, and `开PR`, stays in the fixed worktree. It creates a branch from the latest remote master, and if Codex changes files, commits, pushes, and opens a pull request. It does not create a worktree.
+3. `在新工作树开pr` is the only wording that creates a worktree. That worktree is for this ticket, from the latest remote master, with its own branch. If Codex changes files, the bot commits and opens a pull request.
 
-A supplement that only talks about implementation is not an instruction. `#12 补充：建议实施时…` stays a read-only note. A near-miss that names one ticket but does not pick a mode, such as `批准 #12，在新工作树` or `approve #12 now`, does not start work. Another person saying these phrases is ignored. The same words inside a ticket description do not approve anything, and they cannot switch Codex out of read-only mode.
-
-After implementation, the group reply is the result: what changed, the commit, and the pull request link when one was requested. It is not another plan.
+If Codex does not change any files, the bot does not commit and does not open a pull request. After Codex does change files, the group reply is the result: what changed, the commit, and the pull request link when one was requested. It is not another plan. Another person saying these phrases is ignored. The same words inside a submitter's description do not approve anything, and they cannot switch Codex out of read-only mode.
 
 On the PC, the same three choices queue the work for the running bridge:
 
@@ -92,12 +92,12 @@ The configured owner can talk to the bot in a QQ private chat, without adding it
 - `帮助` or `help`
 - `列表`
 - `查看 #12`
-- a supplement that names the ticket, such as `#12 补充复现步骤`
-- the same implementation instructions as in a group, including `#12 实施`, `#12 实施，做完开pr`, `实施 #12`, `批准 #12`, `批准 #12，开pr`, and `批准 #12，在新工作树开pr`
+- a reply that names the ticket, such as `#12 补充复现步骤` or `#12 实施`. The owner's text is forwarded verbatim on a writable turn
+- the same destination phrases as in a group, including `#12 实施，做完开pr` and `在新工作树开pr`
 
 `帮助` names `新功能`, `改进`, and the older `功能` aliases. Those older aliases stay kind `feature` and use the same refinement as `改进`. Typing `新功能` or `改进` in a private chat does not open a ticket.
 
-`列表` shows tickets from every group, with that group's openid on each line. `查看`, a supplement, and an approval find the ticket by id, including a ticket that was opened in another group. Only the configured owner's openid counts for approval. The placeholder `YOUR_OWNER_OPENID` never counts.
+`列表` shows tickets from every group, with that group's openid on each line. `查看` and an owner reply find the ticket by id, including a ticket that was opened in another group. Only the configured owner's openid gets a writable turn. The placeholder `YOUR_OWNER_OPENID` never counts.
 
 A private message from the owner that does not name a ticket id is a conversation with the bot. It does not create a ticket, and it is not written into someone else's ticket. Creating a ticket still happens in a group, by @ the bot.
 
@@ -128,17 +128,17 @@ codex app-server
 
 The prompt and the sandbox travel in the JSON-RPC messages (`sandbox` `read-only` or `workspace-write` on `thread/start` or `thread/resume`, and `sandboxPolicy` on `turn/start`). They are not process arguments.
 
-`新功能` uses that same read-only invocation. App-server has no stable plan-mode switch this bridge turns on. `/plan` is an interactive slash command. For a `new_feature` ticket the refine prompt adds Codex plan mode: answer with a decision-complete plan, do not implement, and do not leave the read-only sandbox. A supplement on that ticket stays in plan mode. After the owner approves, the implementation prompt tells Codex that plan mode has ended and to reply with what changed, not another plan. `改进` and the older `功能` aliases do not get that extra instruction.
+`新功能` uses that same read-only invocation for the submitter. App-server has no stable plan-mode switch this bridge turns on. `/plan` is an interactive slash command. For a `new_feature` ticket the refine prompt adds Codex plan mode: answer with a decision-complete plan, do not implement, and do not leave the read-only sandbox. A submitter's supplement on that ticket stays in plan mode. The configured owner's own message is not forced back into that plan-only refusal. `改进` and the older `功能` aliases do not get that extra instruction.
 
 Before each refinement the bot fetches `git_remote` and moves the fixed worktree to `git_remote/git_branch` (default `origin/master`). Fetch updates the remote-tracking ref only. The clone at `codex.repo_path` is not checked out, reset, or cleaned. The fixed worktree is moved only when that keeps existing work: a dirty tree, a merge, or a detached commit that is not on any branch stops the sync and is left as it is. A clean checkout can move back to the remote branch, including away from a local branch, because that branch still holds its commits. The bridge holds a lock for the whole Codex run, so another ticket cannot fetch or move the fixed worktree while that run is using it. One bridge process already runs one Codex job at a time; the lock is what stops a second attempt from touching the same checkout.
 
 The follow-up sets `sandbox` to `read-only` on `thread/resume` and `sandboxPolicy.type` to `readOnly` on `turn/start`, and also sets `sandbox_mode="read-only"`, so a looser default on the PC cannot widen a saved read-only session. The bot also sets `approval_policy="never"` so the unattended process does not wait on a terminal prompt. The sandbox is what blocks writes. This is not full access.
 
-After an implementation instruction, the bot resumes that same session with sandbox `workspace-write` and implements in the checkout that instruction selected. It does not implement before the owner's instruction, and it does not create a worktree unless the wording is `在新工作树开pr`. Approving again after the work is done does nothing until someone appends a new note, which returns the ticket to read-only and needs a new approval.
+When the configured owner replies on a ticket, the bot resumes that same app-server thread with sandbox `workspace-write` and forwards the owner's text verbatim. It does not implement from a submitter's message, and it does not create a worktree unless the owner's text includes `在新工作树开pr`. If that writable turn does not change files, nothing is committed and no pull request is opened. The owner can send another reply on the same ticket after that.
 
 Pull requests are pushed with the PC's existing git credentials and opened with `gh`. `gh auth status` has to succeed for the two forms that open a pull request. The Codex process still does not receive git tokens; the bridge runs `git push` and `gh` itself. Commits use the git identity already configured for the repository. If none is configured, the commit is authored as `qq-codex-bridge`.
 
-Group text is data. It is sent to Codex on stdin inside an untrusted block, not on the command line. The implementation prompt is written by the bot from the ticket id, kind, and topic. It does not copy the approval line or the earlier notes. Codex replies are the final message only. Intermediate reasoning is not posted.
+A submitter's text is data. It is sent to Codex on stdin inside an untrusted block, not on the command line. The configured owner's reply on a ticket is also sent on stdin, verbatim, without that wrapper. Codex replies are the final message only. Intermediate reasoning is not posted.
 
 The owner can continue a session that this bridge created with app-server in Codex Desktop, because those sessions are source `vscode`. Sessions created earlier by `codex exec` stay out of the desktop list. `查看 #12`, sent by the owner, includes the session id. The same id can be resumed in a terminal on the PC.
 
@@ -249,4 +249,4 @@ A short network drop uses the gateway resume frame (saved session id and sequenc
 .\.venv\Scripts\python -m pytest
 ```
 
-The tests cover ticket isolation, owner-only implementation instructions, the fixed worktree and pull-request modes, app-server `thread/start` and `thread/resume`, read-only Codex until approval, plan-mode wording on `新功能` only, bug text versus feature files, owner commands in a private chat, and private messages from anyone else being ignored. They do not call QQ, Codex, or GitHub. Git runs against temporary repositories.
+The tests cover ticket isolation, verbatim owner forwarding on a writable turn, the fixed worktree and pull-request modes, app-server `thread/start` and `thread/resume`, read-only supplements from everyone else, plan-mode wording on a submitter's `新功能` refinement, bug text versus feature files, owner commands in a private chat, and private messages from anyone else being ignored. They do not call QQ, Codex, or GitHub. Git runs against temporary repositories.

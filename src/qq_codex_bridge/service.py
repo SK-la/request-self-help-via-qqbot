@@ -1,8 +1,9 @@
 """Accept group messages and turn queued jobs into Codex requests.
 
-The service decides sandbox mode from the job kind it stored. Group text can
-create, append, or ask for approval, but it is never copied into the Codex
-argument list and it cannot select workspace-write.
+The service decides sandbox mode. A submitter's text stays read-only and is
+never copied into the Codex argument list. A reply from the configured owner
+on a ticket is forwarded verbatim on a writable turn. Other people cannot
+make that turn writable.
 """
 
 from __future__ import annotations
@@ -23,10 +24,13 @@ from qq_codex_bridge.parse import (
     UnclearApproval,
     ViewCommand,
     WhoamiCommand,
+    destination_for_owner_text,
+    owner_text_requests_work,
     parse_command,
 )
 from qq_codex_bridge.policy import can_append, can_approve, can_view, is_owner, owner_is_configured
-from qq_codex_bridge.prompts import implement_prompt, refine_prompt
+from qq_codex_bridge.prompts import implement_prompt, owner_prompt, refine_prompt
+from qq_codex_bridge.textutil import normalize_message
 from qq_codex_bridge.replies import FileReply, chunk_bug_text, format_codex_reply, ticket_label
 from qq_codex_bridge.store import Store, utc_now
 from qq_codex_bridge.worktree import WorkspaceBlocked, WorkspaceBusy, WorkspaceFailed
@@ -44,19 +48,27 @@ _HELP = (
     "新功能会只读细化，并按计划模式给出实现计划，不改代码。改进沿用原来的功能需求细化。\n"
     "原来的写法仍然有效，细化方式和改进相同：功能、功能需求、feature request、feature、feat、需求、fr。\n"
     "补充时必须带上工单号，例如 #12 补充复现步骤。没有工单号的群消息不会进入任何工单。\n"
-    "同一个人可以有多张工单，只能用工单号区分。\n"
-    "实现只能由所有者发起，整句就是指令，例如：\n"
-    f"{_APPROVAL_EXAMPLES}\n"
-    "没有开pr就在固定工作树提交。写了开pr就在固定工作树开拉取请求。只有在新工作树开pr会新建工作树。"
+    "同一个人可以有多张工单，只能用工单号区分。别人的工单不能补充。\n"
+    "所有者在工单上的任何回复都会原样交给 Codex，这一轮可以改工作区，不要求固定口令。\n"
+    "Codex 自己判断这是不是在要求实现。其他人的补充仍然只读，不能批准实现。\n"
+    "若文字要求开拉取请求，包括做完开pr，就在固定工作树里开分支和拉取请求，不新建工作树。\n"
+    "若文字里写了「在新工作树开pr」，才会新建工作树、分支、提交和拉取请求。\n"
+    "其他实现提交在固定工作树，不开拉取请求。没改文件就不会提交，也不会开拉取请求。\n"
+    "例如：\n"
+    f"{_APPROVAL_EXAMPLES}"
 )
 _PRIVATE_HELP = (
     "私聊不会新开工单。新工单请在群里 @ 我，例如：新功能 连打判定，改进 判定音效，或 bug 谱面偏移。\n"
     "新功能按计划模式只读细化。改进沿用原来的功能需求细化。原来的功能等写法仍然有效，细化方式和改进相同。\n"
     "查看：查看 #12。列表会列出所有群的工单。\n"
     "补充必须带上工单号，例如 #12 补充复现步骤。没有工单号的私聊不会写入任何工单。\n"
-    "实现只能由所有者发起，整句就是指令，例如：\n"
-    f"{_APPROVAL_EXAMPLES}\n"
-    "没有开pr就在固定工作树提交。写了开pr就在固定工作树开拉取请求。只有在新工作树开pr会新建工作树。"
+    "所有者在工单上的任何回复都会原样交给 Codex，这一轮可以改工作区，不要求固定口令。\n"
+    "Codex 自己判断这是不是在要求实现。\n"
+    "若文字要求开拉取请求，包括做完开pr，就在固定工作树里开分支和拉取请求，不新建工作树。\n"
+    "若文字里写了「在新工作树开pr」，才会新建工作树、分支、提交和拉取请求。\n"
+    "其他实现提交在固定工作树，不开拉取请求。没改文件就不会提交，也不会开拉取请求。\n"
+    "例如：\n"
+    f"{_APPROVAL_EXAMPLES}"
 )
 _INVALID_EXAMPLE = {
     "new_feature": "新功能 连打判定",
@@ -69,6 +81,10 @@ _APPROVED = {
     "pr": "已批准 #{ticket_id}。将在固定工作树里新建分支，实现并提交后开拉取请求，不新建工作树。",
     "worktree_pr": "已批准 #{ticket_id}。将为这张工单新建工作树，在新分支上实现并提交，然后开拉取请求。",
 }
+_FORWARDED = (
+    "已把所有者的原话交给 Codex 处理工单 #{ticket_id}。"
+    "这一轮可以改工作区。若没有改动，不会提交，也不会开拉取请求。"
+)
 _MAX_ATTEMPTS = 3
 
 
@@ -199,6 +215,7 @@ class Bridge:
         if job is None:
             return Step([], 0.8)
         checkout = None
+        published_commit = False
         try:
             checkout = self._open_checkout(job)
             if checkout is not None and job.kind == "implement":
@@ -210,6 +227,7 @@ class Bridge:
                 )
             request = self._request_for(job, cwd=None if checkout is None else checkout.cwd)
             result = runner.run(request)
+            final_message = getattr(result, "final_message", "")
             if checkout is not None and job.kind == "implement":
                 ticket = self.store.get_ticket(job.ticket_id)
                 if ticket is None:
@@ -218,11 +236,13 @@ class Bridge:
                     checkout,
                     ticket_id=ticket.id,
                     topic=ticket.topic,
-                    summary=getattr(result, "final_message", ""),
+                    summary=final_message,
                 )
-                final_message = _with_note(getattr(result, "final_message", ""), published.note)
-            else:
-                final_message = getattr(result, "final_message", "")
+                if published.commit_sha:
+                    published_commit = True
+                    final_message = _with_note(published.note, final_message)
+                elif job.note_id is None:
+                    raise WorkspaceFailed("Codex 没有改动任何文件，没有提交。")
         except (WorkspaceBusy, WorkspaceBlocked) as exc:
             previous = job.last_error
             self.store.retry_job(
@@ -263,7 +283,7 @@ class Bridge:
         if request.session_id is None and not session_id:
             return self._fail_or_retry(job, "codex did not return a session id")
         kept_session = session_id or request.session_id
-        implemented = job.kind == "implement"
+        implemented = self._mark_implemented(job, checkout, published_commit)
         self.store.complete_job(
             job.id,
             session_id=kept_session,
@@ -359,15 +379,19 @@ class Bridge:
         if job.kind == "implement":
             if not ticket.codex_session_id:
                 raise CodexFailed(f"ticket #{ticket.id} has no Codex session to resume")
+            mode = job.approval_mode or "fixed"
+            if job.note_id is not None:
+                note = self.store.get_note(job.note_id)
+                if note is None:
+                    raise CodexFailed(f"ticket #{ticket.id} is missing the owner's message")
+                prompt = owner_prompt(ticket, note.body, repo_url=self.repo_url, mode=mode)
+            else:
+                prompt = implement_prompt(ticket, repo_url=self.repo_url, mode=mode)
             return CodexRequest(
                 ticket_id=ticket.id,
                 mode="workspace-write",
                 session_id=ticket.codex_session_id,
-                prompt=implement_prompt(
-                    ticket,
-                    repo_url=self.repo_url,
-                    mode=job.approval_mode or "fixed",
-                ),
+                prompt=prompt,
                 cwd=cwd,
             )
         note = self.store.get_note(job.note_id) if job.note_id is not None else None
@@ -421,7 +445,7 @@ class Bridge:
             message,
             f"已创建工单 #{ticket.id}（{label}：{ticket.topic}）。\n"
             f"{plan}"
-            f"补充请 @ 我并写上 #{ticket.id}。实现需要所有者发送：#{ticket.id} 实施，或 批准 #{ticket.id}",
+            f"补充请 @ 我并写上 #{ticket.id}。所有者回复这张工单时，原话会交给 Codex 判断要不要实现。",
         )
 
     def _append(self, message: GroupMessage, command: AppendCommand) -> list[Delivery]:
@@ -430,6 +454,8 @@ class Bridge:
             return [self._say(message, f"没有找到工单 #{command.ticket_id}。")]
         if not can_append(message.sender_openid, ticket, self.owner_openid):
             return [self._say(message, f"不能写入 #{ticket.id}。只有提交者本人可以补充，所有者除外。")]
+        if is_owner(message.sender_openid, self.owner_openid):
+            return self._owner_forward(message, ticket.id)
         if ticket.status in {"approved", "implementing"}:
             return [self._say(message, f"工单 #{ticket.id} 正在等待或执行实现，这一轮结束后再补充。")]
         self.store.append_note(
@@ -444,25 +470,52 @@ class Bridge:
         return [self._say(message, f"已把这条说明记入 #{ticket.id}，正在只读细化。")]
 
     def _approve(self, message: GroupMessage, command: ApproveCommand) -> list[Delivery]:
-        text = self._approval_result(
-            ticket_id=command.ticket_id,
-            mode=command.mode,
-            sender_openid=message.sender_openid,
-            group_openid=message.group_openid,
-            source_msg_id=message.message_id,
-            received_at=message.received_at,
-            trusted_pc=False,
-            channel=message.channel,
-        )
-        return [self._say(message, text)]
+        if can_approve(message.sender_openid, self.owner_openid):
+            return self._owner_forward(message, command.ticket_id)
+        return [self._say(message, _ignored(command.ticket_id))]
 
     def _unclear(self, message: GroupMessage, command: UnclearApproval) -> list[Delivery]:
         if not can_approve(message.sender_openid, self.owner_openid):
             return [self._say(message, _ignored(command.ticket_id))]
-        ticket = self.store.get_ticket(command.ticket_id)
+        return self._owner_forward(message, command.ticket_id)
+
+    def _owner_forward(self, message: GroupMessage, ticket_id: int) -> list[Delivery]:
+        if not can_approve(message.sender_openid, self.owner_openid):
+            return [self._say(message, _ignored(ticket_id))]
+        ticket = self.store.get_ticket(ticket_id)
         if not self._in_room(message, ticket):
-            return [self._say(message, f"没有找到工单 #{command.ticket_id}。")]
-        return [self._say(message, _forms_hint(command.ticket_id))]
+            return [self._say(message, f"没有找到工单 #{ticket_id}。")]
+        if ticket.status in {"approved", "implementing"}:
+            return [self._say(message, f"工单 #{ticket.id} 已经在实现队列里。")]
+        text = normalize_message(message.text)
+        mode = destination_for_owner_text(text)
+        if mode not in _APPROVED:
+            mode = "fixed"
+        idle = "implemented" if ticket.status == "implemented" else "refining"
+        self.store.enqueue_owner_turn(
+            ticket_id=ticket.id,
+            sender_openid=message.sender_openid,
+            body=text,
+            source_msg_id=message.message_id,
+            group_openid=self._reply_target(message),
+            received_at=message.received_at,
+            approval_mode=mode,
+            reply_channel=message.channel if message.channel in {"group", "c2c"} else "group",
+            idle_status=idle,
+        )
+        if owner_text_requests_work(text):
+            return [self._say(message, _APPROVED[mode].format(ticket_id=ticket.id))]
+        return [self._say(message, _FORWARDED.format(ticket_id=ticket.id))]
+
+    def _mark_implemented(self, job: Job, checkout, published_commit: bool) -> bool:
+        if job.kind != "implement":
+            return False
+        if checkout is not None:
+            return published_commit
+        if job.note_id is None:
+            return True
+        note = self.store.get_note(job.note_id)
+        return owner_text_requests_work(note.body if note is not None else "")
 
     def _approval_result(
         self,
@@ -541,7 +594,7 @@ class Bridge:
             return self._say(
                 message,
                 "这是和机器人的单独对话，没有写入任何工单。\n"
-                "查看或补充请带上工单号，例如 #12。实现请用：#12 实施、批准 #12、批准 #12，开pr，或 批准 #12，在新工作树开pr。",
+                "查看或进入工单请带上工单号，例如 #12。你在工单上的原话会交给 Codex。",
             )
         return self._say(message, _HELP)
 

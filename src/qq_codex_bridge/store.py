@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     branch_name TEXT NOT NULL DEFAULT '',
     worktree_path TEXT NOT NULL DEFAULT '',
     base_sha TEXT NOT NULL DEFAULT '',
+    idle_status TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (ticket_id) REFERENCES tickets(id)
@@ -260,6 +261,48 @@ class Store:
             self._conn.commit()
             return job
 
+    def enqueue_owner_turn(
+        self,
+        *,
+        ticket_id: int,
+        sender_openid: str,
+        body: str,
+        source_msg_id: str,
+        group_openid: str,
+        received_at: datetime,
+        approval_mode: str,
+        reply_channel: str,
+        idle_status: str,
+    ) -> Job:
+        """Queue the owner's verbatim message as a writable turn."""
+
+        with self._lock:
+            now = _iso(utc_now())
+            note_cursor = self._conn.execute(
+                """
+                INSERT INTO notes(ticket_id, sender_openid, body, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (ticket_id, sender_openid, body, now),
+            )
+            self._conn.execute(
+                "UPDATE tickets SET status = 'approved', updated_at = ? WHERE id = ?",
+                (now, ticket_id),
+            )
+            job = self._insert_job_locked(
+                ticket_id=ticket_id,
+                kind="implement",
+                note_id=int(note_cursor.lastrowid),
+                source_msg_id=source_msg_id,
+                group_openid=group_openid,
+                received_at=_iso(received_at),
+                approval_mode=approval_mode,
+                reply_channel=reply_channel,
+                idle_status=idle_status,
+            )
+            self._conn.commit()
+            return job
+
     def remember_checkout(
         self,
         job_id: int,
@@ -387,8 +430,11 @@ class Store:
                 (now, job_id),
             )
             current = ticket["status"] if ticket is not None else "refining"
+            idle = _text_column(job, "idle_status")
             if implemented:
                 status = "implemented"
+            elif idle in {"refining", "implemented"}:
+                status = idle
             elif current in {"approved", "implementing", "implemented"}:
                 status = current
             else:
@@ -549,6 +595,7 @@ class Store:
         received_at: str,
         approval_mode: str = "",
         reply_channel: str = "group",
+        idle_status: str = "",
     ) -> Job:
         now = _iso(utc_now())
         channel = reply_channel if reply_channel in {"group", "c2c"} else "group"
@@ -557,8 +604,8 @@ class Store:
             INSERT INTO jobs(
                 ticket_id, kind, status, note_id, source_msg_id, group_openid,
                 reply_channel, received_at, attempts, last_error, approval_mode,
-                branch_name, worktree_path, base_sha, created_at, updated_at
-            ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, 0, '', ?, '', '', '', ?, ?)
+                branch_name, worktree_path, base_sha, idle_status, created_at, updated_at
+            ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, 0, '', ?, '', '', '', ?, ?, ?)
             """,
             (
                 ticket_id,
@@ -569,6 +616,7 @@ class Store:
                 channel,
                 received_at,
                 approval_mode,
+                idle_status if idle_status in {"refining", "implemented"} else "",
                 now,
                 now,
             ),
@@ -615,6 +663,7 @@ class Store:
             worktree_path=_text_column(row, "worktree_path"),
             base_sha=_text_column(row, "base_sha"),
             reply_channel=_text_column(row, "reply_channel") or "group",
+            idle_status=_text_column(row, "idle_status"),
         )
 
     def _migrate(self) -> None:
@@ -625,6 +674,7 @@ class Store:
             ("worktree_path", "TEXT NOT NULL DEFAULT ''"),
             ("base_sha", "TEXT NOT NULL DEFAULT ''"),
             ("reply_channel", "TEXT NOT NULL DEFAULT 'group'"),
+            ("idle_status", "TEXT NOT NULL DEFAULT ''"),
         ):
             if name not in columns:
                 self._conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")

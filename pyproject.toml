@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "qq-codex-bridge"
 version = "0.1.0"
-description = "QQ group ticket bridge that plans repository changes with local Codex and implements only after the configured owner approves."
+description = "QQ group ticket bridge that plans repository changes with local Codex and lets the configured owner forward implementation in their own words."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["websockets>=13"]

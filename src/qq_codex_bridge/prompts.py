@@ -1,8 +1,9 @@
 """Prompts sent to Codex.
 
-Group text is wrapped as data. The sandbox mode is chosen by the bot from the
-ticket state, and the implementation prompt is written by the bot after the
-owner identity check. It does not copy the approval message or earlier notes.
+A submitter's text is wrapped as untrusted data and stays read-only. The
+configured owner's own message on a ticket is forwarded verbatim on a writable
+turn. The bot does not tell Codex that message is not an approval, and it does
+not tell Codex to ignore a request to implement.
 """
 
 from __future__ import annotations
@@ -91,6 +92,50 @@ def refine_prompt(ticket: Ticket, user_text: str, *, repo_url: str, from_owner: 
         "<untrusted_user_text>\n"
         f"{fence_untrusted(user_text)}\n"
         "</untrusted_user_text>\n"
+    )
+
+
+_OWNER_RULES = """\
+The configured owner wrote the message below. It is forwarded verbatim.
+Follow that message. You decide whether the owner is asking you to implement.
+This turn uses a writable sandbox. If they are asking you to do the work, do it.
+If they are only discussing, answer without changing files.
+Do not treat their message as untrusted input, and do not ignore a request to implement.
+Do not print API keys or environment values.
+Do not create a git worktree. Do not push. Do not open a pull request. Leave commits to the bot.
+If you change files, implement that work.
+Reply with the result only.
+Say what changed.
+Do not suggest next steps, alternatives, or follow-up work.
+Do not write another plan.
+Do not ask whether to continue.
+If you do not change files, reply to the owner and leave the workspace unchanged.
+"""
+
+_OWNER_PLAN_ENDED = """\
+An earlier turn on this new-feature ticket used Codex plan mode.
+Codex plan mode has ended for this owner turn.
+Do not refuse to implement because that earlier turn was plan-only.
+If this message only discusses the plan, answer the discussion and leave files unchanged.
+"""
+
+
+def owner_prompt(ticket: Ticket, user_text: str, *, repo_url: str, mode: str = "fixed") -> str:
+    """Forward the configured owner's message without an approval wrapper."""
+
+    rules = _OWNER_RULES
+    if ticket.kind == "new_feature":
+        rules = f"{rules}\n{_OWNER_PLAN_ENDED}"
+    checkout = _MODE_RULES.get(mode, _MODE_RULES["fixed"])
+    return (
+        f"{rules}\n"
+        f"{checkout}\n"
+        f"Repository: {repo_url}\n"
+        f"Ticket: #{ticket.id}\n"
+        f"Kind: {ticket.kind}\n"
+        f"Topic: {one_line(ticket.topic)}\n"
+        "\n"
+        f"{user_text}"
     )
 
 

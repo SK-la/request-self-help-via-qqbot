@@ -68,6 +68,7 @@ class Job:
     worktree_path: str = ""
     base_sha: str = ""
     reply_channel: str = "group"
+    idle_status: str = ""
 
 
 @dataclass(frozen=True)
