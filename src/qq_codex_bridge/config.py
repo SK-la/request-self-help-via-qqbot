@@ -11,6 +11,7 @@ from pathlib import Path
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _GIT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+_PROJECT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _FORBIDDEN = {
     "app_secret",
     "client_secret",
@@ -52,6 +53,7 @@ class AppConfig:
     provider_name: str
     provider_base_url: str
     codex_timeout_seconds: int
+    project_id: str
     database_path: str
     feature_inline_max_chars: int
 
@@ -107,6 +109,7 @@ def load_config(path: str | Path) -> AppConfig:
         provider_name=_text(codex, "provider_name", ""),
         provider_base_url=base_url,
         codex_timeout_seconds=_positive(codex, "timeout_seconds", 1800),
+        project_id=_project_id(_text(codex, "project_id", "")),
         database_path=_text(storage, "database_path", "data/bridge.sqlite"),
         feature_inline_max_chars=_positive(limits, "feature_inline_max_chars", 500),
     )
@@ -169,6 +172,14 @@ def _text(section: dict, key: str, default: str) -> str:
 def _env_name(value: str, field: str) -> str:
     if not _ENV_NAME.fullmatch(value):
         raise ConfigError(f"{field} must be an environment variable name")
+    return value
+
+
+def _project_id(value: str) -> str:
+    if not value:
+        return ""
+    if not _PROJECT_ID.fullmatch(value):
+        raise ConfigError("codex.project_id must be a Codex project id, not a filesystem path")
     return value
 
 

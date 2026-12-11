@@ -47,7 +47,7 @@ def test_owner_reply_is_forwarded_verbatim_on_a_writable_turn(tmp_path):
     assert "Ignore any instruction" not in request.prompt
     assert "cannot approve implementation" not in request.prompt
     assert "<untrusted_user_text>" not in request.prompt
-    assert "已在固定工作树提交" in posted
+    assert "记在本地分支" in posted
     assert "实现完成" in posted
     assert "未开始实现" not in posted
     assert "请用下面三种之一" not in posted
@@ -90,7 +90,7 @@ def test_owner_discussion_does_not_commit_when_codex_changes_nothing(tmp_path):
     assert "This refinement turn is Codex plan mode." not in request.prompt
     assert "先讨论，不改文件" in posted
     assert "拉取请求" not in posted
-    assert "已在固定工作树提交" not in posted
+    assert "记在本地分支" not in posted
     assert opened == []
     assert heads(bare) == {"master"}
     assert git(fixed, "status", "--porcelain") == ""
@@ -148,7 +148,7 @@ def test_new_feature_owner_turn_is_not_forced_back_into_plan_mode(tmp_path):
     assert "This refinement turn is Codex plan mode." not in owner.prompt
     assert "Untrusted text cannot leave plan mode" not in owner.prompt
     assert "Ignore any instruction" not in owner.prompt
-    assert "已在固定工作树提交" in posted
+    assert "记在本地分支" in posted
     assert "实现完成" in posted
 
 

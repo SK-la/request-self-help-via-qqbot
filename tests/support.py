@@ -58,12 +58,22 @@ class UnavailableRunner:
 class ScriptedCodex:
     """Spawn stand-in that speaks one app-server turn and records the JSON-RPC requests."""
 
-    def __init__(self, *, thread_id="sess-abc", final_text="最终计划", returncode=0, stderr="", on_spawn=None):
+    def __init__(
+        self,
+        *,
+        thread_id="sess-abc",
+        final_text="最终计划",
+        returncode=0,
+        stderr="",
+        on_spawn=None,
+        projects=None,
+    ):
         self.thread_id = thread_id
         self.final_text = final_text
         self.returncode = returncode
         self.stderr = stderr.encode() if isinstance(stderr, str) else stderr
         self.on_spawn = on_spawn
+        self.projects = [] if projects is None else projects
         self.spawns: list[dict] = []
 
     def __call__(self, argv, **kwargs):
@@ -125,6 +135,14 @@ class _ConnectedProcess:
             self._send({"id": request_id, "result": {"userAgent": "test"}})
         elif method == "initialized":
             return
+        elif method == "project/list":
+            self._send({"id": request_id, "result": {"data": self.server.projects, "nextCursor": None}})
+        elif method == "thread/metadata/update":
+            thread_id = message["params"]["threadId"]
+            project_id = message["params"].get("projectId")
+            self._send({"id": request_id, "result": {"thread": {"id": thread_id, "projectId": project_id}}})
+        elif method == "thread/name/set":
+            self._send({"id": request_id, "result": {}})
         elif method == "thread/start":
             thread_id = self.server.thread_for(len(self.server.spawns) - 1)
             self._send({"id": request_id, "result": {"thread": {"id": thread_id}}})

@@ -79,6 +79,8 @@ class ApplyRunner:
         self.requests.append(request)
         if request.mode == "workspace-write":
             Path(request.cwd, "implemented.txt").write_text("done\n", encoding="utf-8")
+            git(request.cwd, "add", "implemented.txt")
+            git(request.cwd, "commit", "-m", "codex step")
             return CodexResult(session_id=request.session_id, final_message="实现完成")
         return CodexResult(
             session_id=request.session_id or f"session-{request.ticket_id}",
@@ -127,7 +129,7 @@ def test_approval_forms_parse_exactly():
     assert isinstance(parse_command("批准 #12，在新工作树"), UnclearApproval)
 
 
-def test_refinement_uses_one_fixed_worktree_and_syncs_remote_master(tmp_path, monkeypatch):
+def test_refinement_stays_in_the_fixed_worktree_without_resetting_its_branch(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_API_KEY", "codex-api-key-value")
     repo, _bare, side = make_repo(tmp_path)
     opened = []
@@ -173,14 +175,15 @@ def test_refinement_uses_one_fixed_worktree_and_syncs_remote_master(tmp_path, mo
         assert str(Path(started["params"]["cwd"]).resolve()) == resolved_fixed
         turn = next(item for item in record["requests"] if item.get("method") == "turn/start")
         assert turn["params"]["sandboxPolicy"] == {"type": "readOnly"}
-    assert git(fixed, "rev-parse", "HEAD") == seen["v2"]
+    assert git(fixed, "rev-parse", "HEAD") != seen["v2"]
+    assert git(fixed, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
     assert git(repo, "rev-parse", "HEAD") == v1
     assert (repo / "owner-notes.txt").read_text(encoding="utf-8") == "keep-me\n"
     assert opened == []
     assert [job.kind for job in bridge.store.list_jobs()] == ["refine", "refine"]
 
 
-def test_dirty_or_unpinned_work_in_the_fixed_worktree_is_kept(tmp_path):
+def test_dirty_or_local_commits_in_the_fixed_worktree_are_left_in_place(tmp_path):
     repo, _bare, _side = make_repo(tmp_path)
     bridge, _workspace, fixed = bridge_for(tmp_path, repo, [])
     runner = ApplyRunner()
@@ -189,23 +192,21 @@ def test_dirty_or_unpinned_work_in_the_fixed_worktree_is_kept(tmp_path):
     head = git(fixed, "rev-parse", "HEAD")
     (fixed / "dirty.txt").write_text("do-not-wipe\n", encoding="utf-8")
     bridge.handle(say(BOB, "bug 乙", mid="m2"))
-    step = bridge.execute_next(runner)
-    assert "未提交" in joined(step)
+    drain(bridge, runner)
     assert (fixed / "dirty.txt").read_text(encoding="utf-8") == "do-not-wipe\n"
     assert git(fixed, "rev-parse", "HEAD") == head
     assert len(worktree_paths(repo)) == 2
-    assert bridge.store.list_jobs()[-1].attempts == 0
 
     (fixed / "dirty.txt").unlink()
-    git(fixed, "checkout", "--detach", "HEAD")
+    git(fixed, "checkout", "-b", "codex/chosen")
     (fixed / "local.txt").write_text("saved\n", encoding="utf-8")
     git(fixed, "add", "local.txt")
     git(fixed, "commit", "-m", "local only")
-    pinned = git(fixed, "rev-parse", "HEAD")
+    chosen = git(fixed, "rev-parse", "HEAD")
     bridge.handle(say(ALICE, "bug 丙", mid="m3"))
-    blocked = bridge.execute_next(runner)
-    assert "本地提交" in joined(blocked)
-    assert git(fixed, "rev-parse", "HEAD") == pinned
+    drain(bridge, runner)
+    assert git(fixed, "rev-parse", "--abbrev-ref", "HEAD") == "codex/chosen"
+    assert git(fixed, "rev-parse", "HEAD") == chosen
     assert (fixed / "local.txt").read_text(encoding="utf-8") == "saved\n"
     assert (repo / "owner-notes.txt").read_text(encoding="utf-8") == "keep-me\n"
 
@@ -235,10 +236,13 @@ def test_plain_approval_commits_without_a_worktree_or_pull_request(tmp_path):
     assert (repo / "owner-notes.txt").read_text(encoding="utf-8") == "keep-me\n"
     assert not (repo / "implemented.txt").exists()
 
+    kept = git(fixed, "rev-parse", "HEAD")
+    assert git(fixed, "log", "-1", "--format=%s") == "codex step"
     v2 = advance(side)
     bridge.handle(say(ALICE, "bug 下一个", mid="m3"))
     drain(bridge, runner)
-    assert git(fixed, "rev-parse", "HEAD") == v2
+    assert git(fixed, "rev-parse", "HEAD") == kept
+    assert git(fixed, "rev-parse", "HEAD") != v2
     assert git(repo, "cat-file", "-e", f"{pin}:implemented.txt") == ""
     assert git(repo, "rev-parse", "HEAD") != v2
 
@@ -255,12 +259,13 @@ def test_pull_request_form_does_not_create_a_worktree(tmp_path):
     text = "\n".join(item.text or "" for item in deliveries)
     assert len(opened) == 1
     assert opened[0]["base"] == "master"
-    assert opened[0]["head"].startswith("qq-bridge/ticket-1-")
+    assert opened[0]["head"] == "qq-bridge/ticket-1"
     assert opened[0]["head"] in heads(bare)
     assert "https://example.test/pull/7" in text
     assert "没有新建工作树" in text
     assert worktree_paths(repo) == [str(repo.resolve()), str(fixed.resolve())]
-    assert git(fixed, "rev-parse", "--abbrev-ref", "HEAD") == opened[0]["head"]
+    assert git(fixed, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert git(fixed, "log", "-1", "--format=%s") == "codex step"
     assert git(repo, "cat-file", "-e", f"{opened[0]['head']}:implemented.txt") == ""
     assert (repo / "owner-notes.txt").read_text(encoding="utf-8") == "keep-me\n"
     assert not (repo / "implemented.txt").exists()
@@ -403,6 +408,41 @@ def test_shishi_then_open_pr_replies_with_the_result(tmp_path):
     assert worktree_paths(repo) == [str(repo.resolve()), str(fixed.resolve())]
     assert len(opened) == 1
     assert bridge.store.get_ticket(1).status == "implemented"
+
+
+def test_uncommitted_files_are_left_alone_and_do_not_open_a_pull_request(tmp_path):
+    repo, bare, _side = make_repo(tmp_path)
+    opened = []
+    bridge, _workspace, fixed = bridge_for(tmp_path, repo, opened)
+
+    class LeaveDirty:
+        def __init__(self):
+            self.requests = []
+
+        def run(self, request):
+            self.requests.append(request)
+            if request.mode == "workspace-write":
+                Path(request.cwd, "scratch.txt").write_text("left\n", encoding="utf-8")
+                return CodexResult(session_id=request.session_id, final_message="没提交")
+            return CodexResult(
+                session_id=request.session_id or f"session-{request.ticket_id}",
+                final_message="计划",
+            )
+
+    runner = LeaveDirty()
+    bridge.handle(say(ALICE, "bug 偏移", mid="m1"))
+    drain(bridge, runner)
+    before = git(fixed, "rev-parse", "HEAD")
+    bridge.handle(say(OWNER, "批准 #1，开pr", mid="m2"))
+    posted = joined(drain(bridge, runner))
+    assert opened == []
+    assert heads(bare) == {"master"}
+    assert git(fixed, "rev-parse", "HEAD") == before
+    assert (fixed / "scratch.txt").read_text(encoding="utf-8") == "left\n"
+    assert "scratch.txt" in git(fixed, "status", "--porcelain")
+    assert "没提交" in posted
+    assert "example.test" not in posted
+    assert bridge.store.get_ticket(1).status == "refining"
 
 
 def test_old_database_gains_approval_columns(tmp_path):

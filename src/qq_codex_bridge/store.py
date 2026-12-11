@@ -294,6 +294,31 @@ class Store:
                 return None
             return str(session_id)
 
+    def codex_session_ids(self) -> list[str]:
+        """Session ids this bridge stored. Used to assign them to a Codex project."""
+
+        with self._lock:
+            tickets = self._conn.execute(
+                """
+                SELECT codex_session_id FROM tickets
+                WHERE codex_session_id IS NOT NULL AND codex_session_id != ''
+                """
+            ).fetchall()
+            days = self._conn.execute(
+                """
+                SELECT codex_session_id FROM question_days
+                WHERE codex_session_id IS NOT NULL AND codex_session_id != ''
+                """
+            ).fetchall()
+        seen: set[str] = set()
+        ids: list[str] = []
+        for row in (*tickets, *days):
+            value = str(row["codex_session_id"])
+            if value and value not in seen:
+                seen.add(value)
+                ids.append(value)
+        return ids
+
     def enqueue_implement(
         self,
         *,

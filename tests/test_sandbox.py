@@ -1,10 +1,12 @@
 import json
+from pathlib import Path
 
 import pytest
 
 from qq_codex_bridge.codex_cli import CodexCliRunner, build_codex_argv, final_agent_message, spawn_argv
 from qq_codex_bridge.models import CodexRequest
-from qq_codex_bridge.prompts import implement_prompt, refine_prompt
+from qq_codex_bridge.codex_cli import project_id_for_cwd
+from qq_codex_bridge.prompts import implement_prompt, owner_prompt, question_prompt, refine_prompt
 from qq_codex_bridge.service import CodexFailed, CodexUnavailable
 from tests.support import ALICE, OWNER, RecordingRunner, ScriptedCodex, drain, make_bridge, say
 
@@ -24,6 +26,7 @@ def _runner(tmp_path, spawn, **kwargs):
         model=kwargs.get("model", ""),
         provider_name=kwargs.get("provider_name", ""),
         provider_base_url=kwargs.get("provider_base_url", ""),
+        project_id=kwargs.get("project_id", ""),
         spawn=spawn,
     )
 
@@ -33,6 +36,39 @@ def _params(spawn: ScriptedCodex, method: str, *, index: int = -1) -> dict:
         if message.get("method") == method:
             return message["params"]
     raise AssertionError(method)
+
+
+def test_injected_prompts_do_not_constrain_commits_or_branches():
+    from qq_codex_bridge.models import Ticket
+
+    sample = Ticket(1, "bug", "偏移", "alice", "group", "refining", None, 1)
+    feature = Ticket(2, "new_feature", "连打", "alice", "group", "refining", None, 1)
+    prompts = [
+        refine_prompt(sample, "note", repo_url="https://github.com/example/game", from_owner=False),
+        refine_prompt(feature, "note", repo_url="https://github.com/example/game", from_owner=True),
+        owner_prompt(sample, "#1 实施", repo_url="https://github.com/example/game", mode="pr"),
+        owner_prompt(feature, "#2 讨论", repo_url="https://github.com/example/game", mode="fixed"),
+        implement_prompt(sample, repo_url="https://github.com/example/game", mode="worktree_pr"),
+        implement_prompt(feature, repo_url="https://github.com/example/game", mode="fixed"),
+        question_prompt("怎么用", repo_url="https://github.com/example/game"),
+    ]
+    forbidden = (
+        "Leave commits to the bot.",
+        "do not switch branches",
+        "Do not create a branch",
+        "Do not switch branches",
+        "The bot selected",
+        "already on a new branch",
+        "already checked out a new branch",
+    )
+    for prompt in prompts:
+        for line in forbidden:
+            assert line not in prompt
+    owner = prompts[2]
+    assert "Do not create a git worktree." in owner
+    assert "Do not push." in owner
+    assert "Do not open a pull request." in owner
+    assert owner.endswith("#1 实施")
 
 
 def test_refine_uses_app_server_read_only_and_ignores_reasoning(tmp_path, monkeypatch):
@@ -314,6 +350,68 @@ def test_configured_qq_secret_name_is_withheld_even_without_a_secret_suffix(tmp_
     assert "QQ_APP_CREDENTIAL" not in env
     assert "NOTES" not in env
     assert QQ_SECRET not in env.values()
+
+
+def test_sessions_take_the_project_whose_root_is_the_checkout(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_API_KEY", "super-secret-value")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    spawn = ScriptedCodex(
+        projects=[
+            {"id": "proj-short", "name": "short", "roots": [{"path": str(tmp_path.resolve())}]},
+            {"id": "proj-qqbot", "name": "qqbot", "roots": [{"path": str(repo.resolve())}]},
+            {"id": "proj-elsewhere", "name": "elsewhere", "roots": [{"path": str(other.resolve())}]},
+        ]
+    )
+    runner = _runner(tmp_path, spawn)
+    runner.repo_path = str(repo)
+    first = runner.run(
+        CodexRequest(
+            ticket_id=None,
+            mode="read-only",
+            session_id=None,
+            prompt="what does this do",
+            cwd=str(repo),
+            thread_name="Questions 2026-12-11",
+        )
+    )
+    started = _params(spawn, "thread/start")
+    assert started["projectId"] == "proj-qqbot"
+    assert Path(started["cwd"]).resolve() == repo.resolve()
+    assert _params(spawn, "initialize")["capabilities"]["experimentalApi"] is True
+    assert _params(spawn, "thread/metadata/update") == {"threadId": first.session_id, "projectId": "proj-qqbot"}
+    assert _params(spawn, "thread/name/set") == {"threadId": first.session_id, "name": "Questions 2026-12-11"}
+    turn = _params(spawn, "turn/start")
+    assert "proj-qqbot" not in turn["input"][0]["text"]
+    assert "Leave commits to the bot." not in turn["input"][0]["text"]
+
+    runner.run(
+        CodexRequest(
+            ticket_id=1,
+            mode="read-only",
+            session_id=first.session_id,
+            prompt="more",
+            cwd=str(repo),
+            thread_name="#1 bug 偏移",
+        )
+    )
+    resumed = _params(spawn, "thread/resume", index=1)
+    assert resumed["threadId"] == first.session_id
+    assert "projectId" not in resumed
+    assert _params(spawn, "thread/metadata/update", index=1)["projectId"] == "proj-qqbot"
+    assert _params(spawn, "thread/name/set", index=1)["name"] == "#1 bug 偏移"
+
+    configured = ScriptedCodex(
+        projects=[{"id": "proj-qqbot", "roots": [{"path": str(repo.resolve())}]}]
+    )
+    named = _runner(tmp_path, configured, project_id="proj-configured")
+    named.repo_path = str(repo)
+    named.run(CodexRequest(ticket_id=1, mode="read-only", session_id=None, prompt="plan", cwd=str(repo)))
+    assert _params(configured, "thread/start")["projectId"] == "proj-configured"
+    assert all(item.get("method") != "project/list" for item in configured.spawns[0]["requests"])
+    assert project_id_for_cwd([], str(repo)) == ""
 
 
 def test_qq_secret_is_redacted_before_it_can_reach_the_group(tmp_path, monkeypatch):

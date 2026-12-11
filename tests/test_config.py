@@ -27,6 +27,7 @@ def test_example_is_a_reusable_template_without_secrets():
     assert config.fixed_worktree_path == r"C:\src\Ez2Lazer-bridge"
     assert config.ticket_worktree_parent == r"C:\src\qq-codex-bridge-tickets"
     assert config.gh_bin == "gh"
+    assert config.project_id == ""
     assert "app_secret" not in text
     assert "clientSecret" not in text
     for source in (ROOT / "src").rglob("*.py"):
@@ -102,6 +103,14 @@ def test_config_rejects_inline_secrets_and_a_missing_repo(tmp_path):
     path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(ConfigError):
         load_config(path)
+
+    raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    raw["codex"]["project_id"] = r"C:\src\not-a-project-id"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ConfigError) as exc:
+        load_config(path)
+    assert "project id" in str(exc.value)
+    assert "not-a-project-id" not in str(exc.value)
 
     repo = tmp_path / "nested"
     repo.mkdir()

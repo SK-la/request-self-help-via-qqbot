@@ -99,6 +99,8 @@ class CodexRequest:
     session_id: str | None
     prompt: str
     cwd: str | None = None
+    project_id: str = ""
+    thread_name: str = ""
 
 
 @dataclass(frozen=True)

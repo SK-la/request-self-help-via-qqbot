@@ -121,6 +121,7 @@ async def serve(config: AppConfig) -> None:
             ticket_worktree_parent=config.ticket_worktree_parent,
             gh_bin=config.gh_bin,
         ),
+        project_id=config.project_id,
     )
     recovered = bridge.recover()
     if recovered:
@@ -141,7 +142,12 @@ async def serve(config: AppConfig) -> None:
         model=config.model,
         provider_name=config.provider_name,
         provider_base_url=config.provider_base_url,
+        project_id=config.project_id,
     )
+    try:
+        runner.assign_stored_sessions(store.codex_session_ids(), cwd=config.fixed_worktree_path)
+    except Exception:
+        log.warning("could not assign stored Codex sessions to a project", exc_info=True)
     stop = asyncio.Event()
 
     async def on_message(message) -> None:

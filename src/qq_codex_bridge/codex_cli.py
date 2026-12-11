@@ -32,6 +32,7 @@ from qq_codex_bridge.models import CodexRequest, CodexResult
 from qq_codex_bridge.service import CodexFailed, CodexUnavailable
 
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_PROJECT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _PROVIDER_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CLIENT_NAME = "qq_codex_bridge"
@@ -180,6 +181,7 @@ class CodexCliRunner:
         model: str = "",
         provider_name: str = "",
         provider_base_url: str = "",
+        project_id: str = "",
         spawn=subprocess.Popen,
     ):
         self.binary = binary
@@ -190,6 +192,7 @@ class CodexCliRunner:
         self.model = model
         self.provider_name = provider_name
         self.provider_base_url = provider_base_url
+        self.project_id = project_id.strip()
         self._spawn = spawn
 
     def run(self, request: CodexRequest) -> CodexResult:
@@ -241,6 +244,7 @@ class CodexCliRunner:
                 work_dir=str(Path(work_dir).resolve()),
                 model=self.model,
                 provider_name=self.provider_name,
+                configured_project_id=self.project_id,
                 deadline=time.monotonic() + self.timeout_seconds,
             )
         except CodexFailed as exc:
@@ -267,6 +271,55 @@ class CodexCliRunner:
             raise CodexFailed("codex returned an empty final message")
         return CodexResult(session_id=session_id, final_message=final)
 
+    def assign_stored_sessions(self, session_ids: list[str], *, cwd: str) -> None:
+        """Point sessions this bridge already stored at the Codex project for this checkout."""
+
+        ids = [item for item in session_ids if item and _SESSION_ID.fullmatch(item)]
+        work_dir = cwd or self.repo_path
+        if not ids or not Path(work_dir).is_dir():
+            return
+        child_env, _hidden = codex_child_environment(
+            os.environ,
+            api_key_env=self.api_key_env,
+            qq_secret_env=self.qq_secret_env,
+        )
+        if not _lookup(child_env, self.api_key_env):
+            return
+        argv = build_codex_argv(
+            binary=self.binary,
+            mode="read-only",
+            model=self.model,
+            provider_name=self.provider_name,
+            provider_base_url=self.provider_base_url,
+            api_key_env=self.api_key_env,
+        )
+        kwargs = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "cwd": work_dir,
+            "env": child_env,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        proc = self._spawn(spawn_argv(argv), **kwargs)
+        stderr_parts: list[bytes] = []
+        stderr_thread = threading.Thread(target=_drain_stderr, args=(proc, stderr_parts), daemon=True)
+        stderr_thread.start()
+        reader = _LineReader(proc.stdout)
+        try:
+            _assign_exchange(
+                proc,
+                reader,
+                work_dir=str(Path(work_dir).resolve()),
+                session_ids=ids,
+                configured_project_id=self.project_id,
+                deadline=time.monotonic() + self.timeout_seconds,
+            )
+        finally:
+            _stop_process(proc)
+            stderr_thread.join(timeout=5)
+
 
 def _exchange(
     proc,
@@ -276,41 +329,57 @@ def _exchange(
     work_dir: str,
     model: str,
     provider_name: str,
+    configured_project_id: str,
     deadline: float,
 ) -> tuple[str, str | None]:
-    _send(
+    ids = _RpcIds()
+    _initialize(proc, reader, deadline, ids)
+    project_id = _resolve_project_id(
         proc,
-        {
-            "method": "initialize",
-            "id": 1,
-            "params": {
-                "clientInfo": {
-                    "name": _CLIENT_NAME,
-                    "title": "QQ Codex Bridge",
-                    "version": __version__,
-                }
-            },
-        },
+        reader,
+        deadline,
+        ids,
+        work_dir=work_dir,
+        requested=request.project_id or configured_project_id,
     )
-    _wait_result(reader, deadline, 1)
-    _send(proc, {"method": "initialized", "params": {}})
     thread_params = _thread_params(
         request,
         work_dir=work_dir,
         model=model,
         provider_name=provider_name,
     )
+    if project_id and not request.session_id:
+        thread_params["projectId"] = project_id
     method = "thread/resume" if request.session_id else "thread/start"
-    _send(proc, {"method": method, "id": 2, "params": thread_params})
-    started = _wait_result(reader, deadline, 2)
+    started = _request(proc, reader, deadline, ids, method, thread_params)
     session_id = _thread_id(started) or request.session_id
     if not session_id:
         raise CodexFailed("codex did not return a session id")
+    if project_id:
+        _request(
+            proc,
+            reader,
+            deadline,
+            ids,
+            "thread/metadata/update",
+            {"threadId": session_id, "projectId": project_id},
+        )
+    thread_name = " ".join(request.thread_name.split())
+    if thread_name:
+        _request(
+            proc,
+            reader,
+            deadline,
+            ids,
+            "thread/name/set",
+            {"threadId": session_id, "name": thread_name[:120]},
+        )
+    turn_id = ids.next()
     _send(
         proc,
         {
             "method": "turn/start",
-            "id": 3,
+            "id": turn_id,
             "params": _turn_params(
                 thread_id=session_id,
                 prompt=request.prompt,
@@ -324,7 +393,7 @@ def _exchange(
     completed: dict | None = None
     while completed is None:
         message = _read_message(reader, deadline)
-        if message.get("id") == 3 and "error" in message:
+        if message.get("id") == turn_id and "error" in message:
             raise CodexFailed(_rpc_error(message))
         events.append(message)
         if message.get("method") == "turn/completed":
@@ -336,6 +405,151 @@ def _exchange(
     if status != "completed":
         raise CodexFailed(_turn_error(completed))
     return final, session_id
+
+
+def _assign_exchange(
+    proc,
+    reader: _LineReader,
+    *,
+    work_dir: str,
+    session_ids: list[str],
+    configured_project_id: str,
+    deadline: float,
+) -> None:
+    ids = _RpcIds()
+    _initialize(proc, reader, deadline, ids)
+    project_id = _resolve_project_id(
+        proc,
+        reader,
+        deadline,
+        ids,
+        work_dir=work_dir,
+        requested=configured_project_id,
+    )
+    if not project_id:
+        return
+    for session_id in session_ids:
+        _request(
+            proc,
+            reader,
+            deadline,
+            ids,
+            "thread/metadata/update",
+            {"threadId": session_id, "projectId": project_id},
+        )
+
+
+class _RpcIds:
+    def __init__(self) -> None:
+        self._value = 0
+
+    def next(self) -> int:
+        self._value += 1
+        return self._value
+
+
+def _initialize(proc, reader: _LineReader, deadline: float, ids: _RpcIds) -> None:
+    _request(
+        proc,
+        reader,
+        deadline,
+        ids,
+        "initialize",
+        {
+            "clientInfo": {
+                "name": _CLIENT_NAME,
+                "title": "QQ Codex Bridge",
+                "version": __version__,
+            },
+            "capabilities": {"experimentalApi": True},
+        },
+    )
+    _send(proc, {"method": "initialized", "params": {}})
+
+
+def _request(proc, reader: _LineReader, deadline: float, ids: _RpcIds, method: str, params: dict) -> dict:
+    request_id = ids.next()
+    _send(proc, {"method": method, "id": request_id, "params": params})
+    return _wait_result(reader, deadline, request_id)
+
+
+def _resolve_project_id(
+    proc,
+    reader: _LineReader,
+    deadline: float,
+    ids: _RpcIds,
+    *,
+    work_dir: str,
+    requested: str,
+) -> str:
+    chosen = requested.strip()
+    if chosen:
+        if not _PROJECT_ID.fullmatch(chosen):
+            raise CodexFailed("codex project id is not a project id")
+        return chosen
+    try:
+        listed = _request(proc, reader, deadline, ids, "project/list", {"limit": 100})
+    except CodexFailed:
+        return ""
+    return project_id_for_cwd(_projects(listed), work_dir)
+
+
+def project_id_for_cwd(projects: list[dict], cwd: str) -> str:
+    """Pick the project whose root contains this checkout. Longer roots win."""
+
+    best_id = ""
+    best_len = -1
+    for project in projects:
+        project_id = project.get("id")
+        if not isinstance(project_id, str) or not _PROJECT_ID.fullmatch(project_id):
+            continue
+        for root in _root_paths(project):
+            if not _cwd_in_root(cwd, root):
+                continue
+            length = len(str(Path(root).expanduser().resolve()))
+            if length > best_len:
+                best_id = project_id
+                best_len = length
+    return best_id
+
+
+def _projects(result: dict) -> list[dict]:
+    data = result.get("data")
+    if not isinstance(data, list):
+        data = result.get("projects")
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict)]
+
+
+def _root_paths(project: dict) -> list[str]:
+    roots = project.get("roots")
+    if not isinstance(roots, list):
+        return []
+    paths: list[str] = []
+    for root in roots:
+        if isinstance(root, str) and root.strip():
+            paths.append(root.strip())
+        elif isinstance(root, dict):
+            path = root.get("path")
+            if isinstance(path, str) and path.strip():
+                paths.append(path.strip())
+    return paths
+
+
+def _cwd_in_root(cwd: str, root: str) -> bool:
+    try:
+        cwd_path = Path(cwd).expanduser().resolve()
+        root_path = Path(root).expanduser().resolve()
+    except OSError:
+        return False
+    if os.path.normcase(str(cwd_path)) == os.path.normcase(str(root_path)):
+        return True
+    try:
+        cwd_path.relative_to(root_path)
+    except ValueError:
+        return False
+    return True
 
 
 def _thread_params(

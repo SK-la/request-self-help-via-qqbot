@@ -32,7 +32,7 @@ from qq_codex_bridge.policy import can_append, can_approve, can_view, is_owner, 
 from qq_codex_bridge.prompts import implement_prompt, owner_prompt, question_prompt, refine_prompt
 from qq_codex_bridge.replies import FileReply, chunk_bug_text, format_codex_reply, format_question_reply, ticket_label
 from qq_codex_bridge.store import Store, local_day, utc_now
-from qq_codex_bridge.textutil import normalize_message
+from qq_codex_bridge.textutil import normalize_message, one_line
 from qq_codex_bridge.worktree import WorkspaceBlocked, WorkspaceBusy, WorkspaceFailed
 
 _APPROVAL_EXAMPLES = (
@@ -53,9 +53,9 @@ _HELP = (
     "同一个人可以有多张工单，只能用工单号区分。别人的工单不能补充。\n"
     "所有者在工单上的任何回复都会原样交给 Codex，这一轮可以改工作区，不要求固定口令。\n"
     "Codex 自己判断这是不是在要求实现。其他人的补充仍然只读，不能批准实现。\n"
-    "若文字要求开拉取请求，包括做完开pr，就在固定工作树里开分支和拉取请求，不新建工作树。\n"
-    "若文字里写了「在新工作树开pr」，才会新建工作树、分支、提交和拉取请求。\n"
-    "其他实现提交在固定工作树，不开拉取请求。没改文件就不会提交，也不会开拉取请求。\n"
+    "若文字要求开拉取请求，包括做完开pr，就留在固定工作树。Codex 提交之后再推送并开拉取请求，不新建工作树。\n"
+    "若文字里写了「在新工作树开pr」，才会新建工作树。Codex 提交之后再推送并开拉取请求。\n"
+    "其他实现留在固定工作树，不开拉取请求。桥接不会提交。未提交的文件会原样留下。\n"
     "例如：\n"
     f"{_APPROVAL_EXAMPLES}"
 )
@@ -68,9 +68,9 @@ _PRIVATE_HELP = (
     "补充必须带上工单号，例如 #12 补充复现步骤。没有工单号的私聊不会写入任何工单。\n"
     "所有者在工单上的任何回复都会原样交给 Codex，这一轮可以改工作区，不要求固定口令。\n"
     "Codex 自己判断这是不是在要求实现。\n"
-    "若文字要求开拉取请求，包括做完开pr，就在固定工作树里开分支和拉取请求，不新建工作树。\n"
-    "若文字里写了「在新工作树开pr」，才会新建工作树、分支、提交和拉取请求。\n"
-    "其他实现提交在固定工作树，不开拉取请求。没改文件就不会提交，也不会开拉取请求。\n"
+    "若文字要求开拉取请求，包括做完开pr，就留在固定工作树。Codex 提交之后再推送并开拉取请求，不新建工作树。\n"
+    "若文字里写了「在新工作树开pr」，才会新建工作树。Codex 提交之后再推送并开拉取请求。\n"
+    "其他实现留在固定工作树，不开拉取请求。桥接不会提交。未提交的文件会原样留下。\n"
     "例如：\n"
     f"{_APPROVAL_EXAMPLES}"
 )
@@ -81,13 +81,13 @@ _INVALID_EXAMPLE = {
     "bug": "bug 谱面偏移",
 }
 _APPROVED = {
-    "fixed": "已批准 #{ticket_id}。将在固定工作树里实现并提交，不新建工作树，也不开拉取请求。",
-    "pr": "已批准 #{ticket_id}。将在固定工作树里新建分支，实现并提交后开拉取请求，不新建工作树。",
-    "worktree_pr": "已批准 #{ticket_id}。将为这张工单新建工作树，在新分支上实现并提交，然后开拉取请求。",
+    "fixed": "已批准 #{ticket_id}。将在固定工作树里继续，不新建工作树，也不开拉取请求。",
+    "pr": "已批准 #{ticket_id}。将留在固定工作树。若 Codex 已经提交，再推送并开拉取请求，不新建工作树。",
+    "worktree_pr": "已批准 #{ticket_id}。将为这张工单新建工作树。若 Codex 已经提交，再推送并开拉取请求。",
 }
 _FORWARDED = (
     "已把所有者的原话交给 Codex 处理工单 #{ticket_id}。"
-    "这一轮可以改工作区。若没有改动，不会提交，也不会开拉取请求。"
+    "这一轮可以改工作区。桥接不会提交。若 Codex 没有提交，不会推送，也不会开拉取请求。"
 )
 _MAX_ATTEMPTS = 3
 _QUESTION_ACK = (
@@ -127,6 +127,7 @@ class Bridge:
         feature_inline_max_chars: int = 500,
         allowed_groups: tuple[str, ...] = (),
         workspace=None,
+        project_id: str = "",
     ):
         self.store = store
         self.owner_openid = owner_openid.strip()
@@ -134,6 +135,7 @@ class Bridge:
         self.feature_inline_max_chars = feature_inline_max_chars
         self.allowed_groups = allowed_groups
         self.workspace = workspace
+        self.project_id = project_id.strip()
 
     def recover(self) -> int:
         return self.store.requeue_running_jobs()
@@ -254,7 +256,7 @@ class Bridge:
                     published_commit = True
                     final_message = _with_note(published.note, final_message)
                 elif job.note_id is None:
-                    raise WorkspaceFailed("Codex 没有改动任何文件，没有提交。")
+                    raise WorkspaceFailed("Codex 没有提交。没有代为提交。")
         except (WorkspaceBusy, WorkspaceBlocked) as exc:
             previous = job.last_error
             self.store.retry_job(
@@ -397,6 +399,8 @@ class Bridge:
                 session_id=self.store.question_session_id(job.question_day),
                 prompt=question_prompt(job.question_text, repo_url=self.repo_url),
                 cwd=cwd,
+                project_id=self.project_id,
+                thread_name=one_line(f"Questions {job.question_day}", limit=80),
             )
         if job.ticket_id is None:
             raise CodexFailed("job has no ticket")
@@ -420,6 +424,8 @@ class Bridge:
                 session_id=ticket.codex_session_id,
                 prompt=prompt,
                 cwd=cwd,
+                project_id=self.project_id,
+                thread_name=_ticket_thread_name(ticket),
             )
         note = self.store.get_note(job.note_id) if job.note_id is not None else None
         if note is None:
@@ -435,6 +441,8 @@ class Bridge:
                 from_owner=is_owner(note.sender_openid, self.owner_openid),
             ),
             cwd=cwd,
+            project_id=self.project_id,
+            thread_name=_ticket_thread_name(ticket),
         )
 
     def _fail_or_retry(self, job: Job, error: str) -> Step:
@@ -715,6 +723,10 @@ class Bridge:
             ticket_id=ticket_id,
             channel=channel if channel in {"group", "c2c"} else "group",
         )
+
+
+def _ticket_thread_name(ticket) -> str:
+    return one_line(f"#{ticket.id} {ticket.kind} {ticket.topic}", limit=80)
 
 
 def _failure_target(job: Job) -> tuple[str, int | None]:

@@ -1,9 +1,10 @@
-"""One fixed git worktree for refinement, plus ticket worktrees only after approval.
+"""One fixed git worktree, plus a ticket worktree only when the owner asks for one.
 
-The main checkout at ``repo_path`` is never reset. Sync moves only the fixed
-worktree, and only when that does not throw away uncommitted work or commits
-that are not already on a branch. A lock is held for the whole Codex run so
-another ticket cannot fetch or move that worktree while it is in use.
+The main checkout at ``repo_path`` is never reset. The fixed worktree is created
+once, detached, when it is missing. Later turns stay in that directory and do
+not check out another branch, so a branch Codex chose is left in place. The
+bridge does not create commits. A lock is held for the whole Codex run so
+another ticket cannot use that worktree at the same time.
 
 Codex itself is not asked to create a worktree. The bridge starts ``codex app-server``
 and does not pass ``--worktree``. On builds that still honor it,
@@ -128,14 +129,13 @@ class GitWorkspace:
         lock = self._acquire()
         try:
             self._assert_layout()
-            target = self._fetch_target()
-            cwd = self._ensure_fixed(target)
+            cwd = self._ensure_fixed_directory()
             return Checkout(
                 cwd=str(cwd),
                 mode="refine",
                 branch_name="",
                 worktree_path="",
-                base_sha=target,
+                base_sha=self._rev(cwd, "HEAD"),
                 created_worktree=False,
                 _lock=lock,
             )
@@ -167,16 +167,8 @@ class GitWorkspace:
                     base_sha=base_sha,
                     lock=lock,
                 )
-            elif mode == "pr":
-                checkout = self._open_fixed_branch(
-                    ticket_id=ticket_id,
-                    job_id=job_id,
-                    branch_name=branch_name,
-                    base_sha=base_sha,
-                    lock=lock,
-                )
             else:
-                checkout = self._open_fixed_commit(base_sha=base_sha, lock=lock)
+                checkout = self._open_fixed_inplace(mode=mode, base_sha=base_sha, lock=lock)
             return checkout
         except Exception:
             lock.release()
@@ -185,7 +177,9 @@ class GitWorkspace:
     def publish(self, checkout: Checkout, *, ticket_id: int, topic: str, summary: str) -> PublishResult:
         if checkout.mode == "refine":
             raise WorkspaceFailed("refinement does not publish")
-        if self._unchanged(Path(checkout.cwd), checkout.base_sha):
+        cwd = Path(checkout.cwd)
+        head = self._rev(cwd, "HEAD")
+        if not checkout.base_sha or head == checkout.base_sha:
             return PublishResult(
                 commit_sha="",
                 pr_url="",
@@ -193,109 +187,51 @@ class GitWorkspace:
                 created_worktree=checkout.created_worktree,
                 note="",
             )
-        message = _commit_message(ticket_id, topic)
-        head = self._commit_changes(checkout.cwd, message, checkout.base_sha)
         if checkout.mode == "fixed":
             pin = f"qq-bridge/fixed-ticket-{ticket_id}"
-            if self._branch_exists(pin):
-                self._git("branch", "-f", pin, head, cwd=checkout.cwd)
-            else:
-                self._git("branch", pin, head, cwd=checkout.cwd)
+            self._point_branch(cwd, pin, head)
             return PublishResult(
                 commit_sha=head,
                 pr_url="",
                 branch_name=pin,
                 created_worktree=False,
                 note=(
-                    f"已在固定工作树提交 {head[:12]}，并记在本地分支 {pin}。"
+                    f"已把 Codex 的提交 {head[:12]} 记在本地分支 {pin}。"
                     "没有新建工作树，没有推送，也没有开拉取请求。"
                 ),
             )
-        self._git("push", "-u", self.remote, f"{checkout.branch_name}:{checkout.branch_name}", cwd=checkout.cwd)
+        branch = self._current_branch(cwd) or checkout.branch_name or f"qq-bridge/ticket-{ticket_id}"
+        if self._current_branch(cwd) != branch:
+            self._point_branch(cwd, branch, head)
+        self._git("push", "-u", self.remote, f"{branch}:{branch}", cwd=cwd)
         pr_url = self._open_pr(
             cwd=checkout.cwd,
             remote=self.remote,
             base=self.branch,
-            head=checkout.branch_name,
+            head=branch,
             title=_commit_message(ticket_id, topic),
             body=f"Ticket #{ticket_id}\n\n{summary.strip()[:6000]}\n",
         )
         if checkout.mode == "pr":
-            note = (
-                f"已在固定工作树的分支 {checkout.branch_name} 提交并开拉取请求：{pr_url}。"
-                "没有新建工作树。"
-            )
+            note = f"已推送分支 {branch} 并开拉取请求：{pr_url}。没有新建工作树。"
         else:
-            note = f"已在新工作树提交分支 {checkout.branch_name}，并开拉取请求：{pr_url}。"
+            note = f"已推送分支 {branch} 并开拉取请求：{pr_url}。"
         return PublishResult(
             commit_sha=head,
             pr_url=pr_url,
-            branch_name=checkout.branch_name,
+            branch_name=branch,
             created_worktree=checkout.created_worktree,
             note=note,
         )
 
-    def _open_fixed_commit(self, *, base_sha: str, lock: FileLock) -> Checkout:
-        fixed = Path(self.fixed_worktree_path)
-        if base_sha and fixed.exists() and self._is_worktree(fixed) and self._keep_started_work(fixed, base_sha):
-            return Checkout(
-                cwd=str(fixed),
-                mode="fixed",
-                branch_name="",
-                worktree_path="",
-                base_sha=base_sha,
-                created_worktree=False,
-                _lock=lock,
-            )
-        target = self._fetch_target()
-        cwd = self._ensure_fixed(target)
+    def _open_fixed_inplace(self, *, mode: str, base_sha: str, lock: FileLock) -> Checkout:
+        cwd = self._ensure_fixed_directory()
         return Checkout(
             cwd=str(cwd),
-            mode="fixed",
-            branch_name="",
+            mode=mode,
+            branch_name=self._current_branch(cwd),
             worktree_path="",
-            base_sha=target,
-            created_worktree=False,
-            _lock=lock,
-        )
-
-    def _open_fixed_branch(
-        self,
-        *,
-        ticket_id: int,
-        job_id: int,
-        branch_name: str,
-        base_sha: str,
-        lock: FileLock,
-    ) -> Checkout:
-        branch = branch_name or f"qq-bridge/ticket-{ticket_id}-{job_id}"
-        fixed = Path(self.fixed_worktree_path)
-        if self._branch_exists(branch):
-            if not base_sha:
-                raise WorkspaceFailed(f"分支 {branch} 已经存在，但没有记录起点")
-            if not fixed.exists():
-                fixed.parent.mkdir(parents=True, exist_ok=True)
-                self._git("worktree", "add", str(fixed), branch, cwd=self.repo_path)
-            else:
-                self._reuse_branch(fixed, branch)
-            return Checkout(
-                cwd=str(fixed),
-                mode="pr",
-                branch_name=branch,
-                worktree_path="",
-                base_sha=base_sha,
-                created_worktree=False,
-                _lock=lock,
-            )
-        target = self._fetch_target()
-        cwd = self._ensure_fixed(target)
-        self._git("checkout", "-b", branch, target, cwd=cwd)
-        return Checkout(
-            cwd=str(cwd),
-            mode="pr",
-            branch_name=branch,
-            worktree_path="",
-            base_sha=target,
+            base_sha=self._recorded_base(cwd, base_sha),
             created_worktree=False,
             _lock=lock,
         )
@@ -310,7 +246,7 @@ class GitWorkspace:
         base_sha: str,
         lock: FileLock,
     ) -> Checkout:
-        branch = branch_name or f"qq-bridge/ticket-{ticket_id}-{job_id}"
+        del branch_name
         path = Path(worktree_path) if worktree_path else Path(self.ticket_worktree_parent) / f"ticket-{ticket_id}-{job_id}"
         if _is_within(self.repo_path, str(path)) or _is_within(self.fixed_worktree_path, str(path)):
             raise WorkspaceBlocked("工单工作树不能放在仓库或固定工作树里面。")
@@ -320,111 +256,47 @@ class GitWorkspace:
             return Checkout(
                 cwd=str(path),
                 mode="worktree_pr",
-                branch_name=branch,
+                branch_name=self._current_branch(path),
                 worktree_path=str(path),
-                base_sha=base_sha or self._merge_base(path),
+                base_sha=self._recorded_base(path, base_sha),
                 created_worktree=False,
                 _lock=lock,
             )
         target = self._fetch_target()
         path.parent.mkdir(parents=True, exist_ok=True)
-        if self._branch_exists(branch):
-            self._git("worktree", "add", str(path), branch, cwd=self.repo_path)
-        else:
-            self._git("worktree", "add", "-b", branch, str(path), target, cwd=self.repo_path)
+        self._git("worktree", "add", "--detach", str(path), target, cwd=self.repo_path)
         return Checkout(
             cwd=str(path),
             mode="worktree_pr",
-            branch_name=branch,
+            branch_name="",
             worktree_path=str(path),
             base_sha=target,
             created_worktree=True,
             _lock=lock,
         )
 
-    def _ensure_fixed(self, target: str) -> Path:
+    def _ensure_fixed_directory(self) -> Path:
         path = Path(self.fixed_worktree_path)
         if path.exists():
             if path.is_file() or not self._is_worktree(path):
                 raise WorkspaceBlocked("固定工作树路径已存在，但不是这个仓库的工作树，没有删除它。")
-            self._match_remote(path, target)
             return path
+        target = self._fetch_target()
         path.parent.mkdir(parents=True, exist_ok=True)
         self._git("worktree", "add", "--detach", str(path), target, cwd=self.repo_path)
         return path
 
-    def _keep_started_work(self, cwd: Path, base_sha: str) -> bool:
-        """Keep a checkout that this job already moved past the recorded base."""
-
+    def _recorded_base(self, cwd: Path, base_sha: str) -> str:
         head = self._rev(cwd, "HEAD")
-        if self._is_ancestor(cwd, base_sha, head) and head != base_sha:
-            return True
-        return head == base_sha and not self._clean(cwd)
-
-    def _match_remote(self, cwd: Path, target: str) -> None:
-        if self._busy_git_dir(cwd):
-            raise WorkspaceBusy("固定工作树的 git 索引正在被占用，没有重置。")
-        if not self._clean(cwd) or self._operation_in_progress(cwd):
-            raise WorkspaceBlocked(self._keep_message(cwd))
-        head = self._rev(cwd, "HEAD")
-        if head == target:
-            return
-        if not self._safe_to_leave(cwd, target):
-            raise WorkspaceBlocked(self._keep_message(cwd))
-        self._git("checkout", "--detach", target, cwd=cwd)
-
-    def _safe_to_leave(self, cwd: Path, target: str) -> bool:
-        if self._busy_git_dir(cwd):
-            return False
-        if not self._clean(cwd) or self._operation_in_progress(cwd):
-            return False
-        head = self._rev(cwd, "HEAD")
-        if head == target or self._is_ancestor(cwd, head, target):
-            return True
-        if not self._is_detached(cwd):
-            return True
-        return self._branch_contains(cwd, head)
-
-    def _keep_message(self, cwd: Path) -> str:
-        if self._busy_git_dir(cwd):
-            return "固定工作树的 git 索引正在被占用，没有重置。"
-        if self._operation_in_progress(cwd):
-            return "固定工作树正在变基或合并，没有动它。"
-        if not self._clean(cwd):
-            return "固定工作树有未提交的改动，已原样保留，没有重置。"
-        sha = self._rev(cwd, "HEAD")[:12]
-        return f"固定工作树有未挂在分支上的本地提交 {sha}，已保留，没有重置。"
-
-    def _reuse_branch(self, cwd: Path, branch: str) -> None:
-        current = self._current_branch(cwd)
-        if current == branch:
-            return
-        if not self._clean(cwd) or self._operation_in_progress(cwd):
-            raise WorkspaceBlocked("固定工作树有未提交的改动，已原样保留，没有改挂分支。")
-        self._git("checkout", branch, cwd=cwd)
-
-    def _unchanged(self, cwd: Path, base_sha: str) -> bool:
-        if not base_sha or not self._clean(cwd):
-            return False
-        return self._rev(cwd, "HEAD") == base_sha
-
-    def _commit_changes(self, cwd: str, message: str, base_sha: str) -> str:
-        if not self._clean(Path(cwd)):
-            self._git("add", "-A", cwd=cwd)
-            commit_args = ["commit", "-m", message]
-            if not self._has_identity(cwd):
-                commit_args = [
-                    "-c",
-                    "user.name=qq-codex-bridge",
-                    "-c",
-                    "user.email=qq-codex-bridge@localhost",
-                    *commit_args,
-                ]
-            self._git(*commit_args, cwd=cwd)
-        head = self._rev(Path(cwd), "HEAD")
-        if base_sha and head == base_sha:
-            raise WorkspaceFailed("Codex 没有改动任何文件，没有提交。")
+        if base_sha and base_sha != head and self._is_ancestor(cwd, base_sha, head):
+            return base_sha
         return head
+
+    def _point_branch(self, cwd: Path, branch: str, head: str) -> None:
+        if self._branch_exists(branch):
+            self._git("branch", "-f", branch, head, cwd=cwd)
+        else:
+            self._git("branch", branch, head, cwd=cwd)
 
     def _fetch_target(self) -> str:
         refspec = f"+refs/heads/{self.branch}:refs/remotes/{self.remote}/{self.branch}"
@@ -463,15 +335,6 @@ class GitWorkspace:
     def _rev(self, cwd: Path, revision: str) -> str:
         return self._git("rev-parse", "--verify", revision, cwd=cwd)
 
-    def _clean(self, cwd: Path) -> bool:
-        try:
-            status = self._git("status", "--porcelain", "--untracked-files=all", cwd=cwd)
-        except GitError as exc:
-            if "index.lock" in str(exc):
-                raise WorkspaceBusy("固定工作树的 git 索引正在被占用，没有重置。") from exc
-            raise
-        return status == ""
-
     def _is_detached(self, cwd: Path) -> bool:
         completed = self._run(["git", "symbolic-ref", "-q", "HEAD"], cwd=str(cwd))
         return completed.returncode != 0
@@ -488,44 +351,12 @@ class GitWorkspace:
         )
         return completed.returncode == 0
 
-    def _branch_contains(self, cwd: Path, revision: str) -> bool:
-        try:
-            listed = self._git("branch", "--contains", revision, cwd=cwd)
-        except GitError:
-            return False
-        return any(self._branch_name(line) for line in listed.splitlines())
-
-    def _branch_name(self, line: str) -> str:
-        name = line.strip()
-        if name.startswith("*"):
-            name = name[1:].strip()
-        if not name or name.startswith("("):
-            return ""
-        return name
-
     def _branch_exists(self, branch: str) -> bool:
         completed = self._run(
             ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
             cwd=self.repo_path,
         )
         return completed.returncode == 0
-
-    def _operation_in_progress(self, cwd: Path) -> bool:
-        git_dir = self._git_dir(cwd)
-        names = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REBASE_HEAD", "BISECT_LOG")
-        if any((git_dir / name).exists() for name in names):
-            return True
-        return (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists()
-
-    def _busy_git_dir(self, cwd: Path) -> bool:
-        return (self._git_dir(cwd) / "index.lock").exists()
-
-    def _git_dir(self, cwd: Path) -> Path:
-        raw = self._git("rev-parse", "--git-dir", cwd=cwd)
-        path = Path(raw)
-        if not path.is_absolute():
-            path = cwd / path
-        return path
 
     def _is_worktree(self, path: Path) -> bool:
         if not path.is_dir() or not (path / ".git").exists():
@@ -539,17 +370,6 @@ class GitWorkspace:
         except GitError:
             return False
         return here == repo
-
-    def _merge_base(self, cwd: Path) -> str:
-        remote_ref = f"refs/remotes/{self.remote}/{self.branch}"
-        try:
-            return self._git("merge-base", "HEAD", remote_ref, cwd=cwd)
-        except GitError:
-            return self._rev(cwd, "HEAD")
-
-    def _has_identity(self, cwd: str) -> bool:
-        completed = self._run(["git", "var", "GIT_AUTHOR_IDENT"], cwd=cwd)
-        return completed.returncode == 0 and bool(_decode(getattr(completed, "stdout", "")).strip())
 
     def _gh_pr(self, *, cwd: str, remote: str, base: str, head: str, title: str, body: str) -> str:
         del remote
