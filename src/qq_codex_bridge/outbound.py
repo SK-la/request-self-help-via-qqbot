@@ -45,14 +45,18 @@ def plan_sends(
         )
     if not pieces:
         return []
-    allowed, first_seq = store.reserve_reply_slots(
-        delivery.source_msg_id,
-        delivery.received_at,
-        len(pieces),
-        limit=limit,
-        window_seconds=window_seconds,
-        now=now,
-    )
+    local = delivery.source_msg_id.startswith("pc:")
+    if local:
+        allowed, first_seq = False, 0
+    else:
+        allowed, first_seq = store.reserve_reply_slots(
+            delivery.source_msg_id,
+            delivery.received_at,
+            len(pieces),
+            limit=limit,
+            window_seconds=window_seconds,
+            now=now,
+        )
     planned: list[PlannedSend] = []
     for offset, (text, filename, file_bytes) in enumerate(pieces):
         planned.append(

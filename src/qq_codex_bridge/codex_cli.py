@@ -5,6 +5,12 @@ Group text is sent on stdin and cannot add flags. Read-only refinement passes
 `--sandbox read-only` before `resume`. Implementation passes
 `--sandbox workspace-write` in that same position, and only when the service
 asks for it.
+
+``--worktree`` is never passed. Codex creates a managed worktree under its
+home directory when that flag is set, and can also create one if the model
+calls its worktree tool. ``features.worktrees=false`` turns the tool off on
+builds that still honor the flag. The working directory is the checkout the
+service prepared, not a new worktree per ticket.
 """
 
 from __future__ import annotations
@@ -115,6 +121,8 @@ def build_codex_argv(
         f'sandbox_mode="{mode}"',
         "-c",
         "check_for_update_on_startup=false",
+        "-c",
+        "features.worktrees=false",
     ]
     argv.extend(
         _provider_args(
@@ -213,15 +221,18 @@ class CodexCliRunner:
         )
         if not _lookup(child_env, self.api_key_env):
             raise CodexUnavailable(f"{self.api_key_env} is not set")
+        work_dir = request.cwd or self.repo_path
         if not Path(self.repo_path).is_dir():
             raise CodexUnavailable("configured Codex repository path is not available")
+        if not Path(work_dir).is_dir():
+            raise CodexUnavailable("Codex worktree path is not available")
         if request.mode == "workspace-write" and not request.session_id:
             raise CodexFailed("refusing to open a writable Codex session without a resume id")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         output_path = self.output_dir / f"ticket-{request.ticket_id}-{uuid.uuid4().hex}.txt"
         argv = build_codex_argv(
             binary=self.binary,
-            repo_path=self.repo_path,
+            repo_path=work_dir,
             output_path=str(output_path.resolve()),
             mode=request.mode,
             session_id=request.session_id,
@@ -234,7 +245,7 @@ class CodexCliRunner:
             "input": request.prompt.encode("utf-8"),
             "capture_output": True,
             "timeout": self.timeout_seconds,
-            "cwd": self.repo_path,
+            "cwd": work_dir,
             "env": child_env,
             "check": False,
         }

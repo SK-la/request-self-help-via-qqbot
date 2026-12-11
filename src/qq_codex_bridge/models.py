@@ -11,6 +11,7 @@ TicketStatus = Literal["refining", "approved", "implementing", "implemented"]
 JobKind = Literal["refine", "implement"]
 JobStatus = Literal["pending", "running", "done", "failed"]
 CodexMode = Literal["read-only", "workspace-write"]
+ApprovalMode = Literal["fixed", "pr", "worktree_pr"]
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,10 @@ class Job:
     received_at: datetime
     attempts: int
     last_error: str
+    approval_mode: str = ""
+    branch_name: str = ""
+    worktree_path: str = ""
+    base_sha: str = ""
 
 
 @dataclass(frozen=True)
@@ -78,6 +83,7 @@ class CodexRequest:
     mode: CodexMode
     session_id: str | None
     prompt: str
+    cwd: str | None = None
 
 
 @dataclass(frozen=True)

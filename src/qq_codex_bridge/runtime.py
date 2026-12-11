@@ -14,6 +14,7 @@ from qq_codex_bridge.qq_api import QQApi
 from qq_codex_bridge.qq_gateway import run_gateway
 from qq_codex_bridge.service import Bridge
 from qq_codex_bridge.store import Store, utc_now
+from qq_codex_bridge.worktree import GitWorkspace
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +68,14 @@ async def serve(config: AppConfig) -> None:
         repo_url=config.repo_url,
         feature_inline_max_chars=config.feature_inline_max_chars,
         allowed_groups=config.group_openids,
+        workspace=GitWorkspace(
+            repo_path=config.repo_path,
+            fixed_worktree_path=config.fixed_worktree_path,
+            remote=config.git_remote,
+            branch=config.git_branch,
+            ticket_worktree_parent=config.ticket_worktree_parent,
+            gh_bin=config.gh_bin,
+        ),
     )
     recovered = bridge.recover()
     if recovered:

@@ -17,9 +17,21 @@ _TICKET_ID = re.compile(
     r"(?:工单\s*[#＃]\s*|ticket\s*[#＃]\s*|[#＃]|工单\s*|ticket\s+)(\d+)",
     re.IGNORECASE,
 )
-_APPROVE = re.compile(
-    r"^(?:批准|同意实现|通过实现|approve|approved)\s*"
-    r"(?:工单\s*[#＃]?\s*|ticket\s*[#＃]?\s*|[#＃])(\d+)\s*$",
+_TICKET_REF = r"(?:工单\s*[#＃]?\s*|ticket\s*[#＃]?\s*|[#＃])(\d+)"
+_APPROVE_WORKTREE_PR = re.compile(
+    rf"^(?:批准)\s*{_TICKET_REF}\s*[，,]\s*在新工作树开\s*pr\s*$",
+    re.IGNORECASE,
+)
+_APPROVE_PR = re.compile(
+    rf"^(?:批准)\s*{_TICKET_REF}\s*[，,]\s*开\s*pr\s*$",
+    re.IGNORECASE,
+)
+_APPROVE_FIXED = re.compile(
+    rf"^(?:批准|approve)\s*{_TICKET_REF}\s*$",
+    re.IGNORECASE,
+)
+_APPROVAL_ATTEMPT = re.compile(
+    r"^(?:批准|同意实现|通过实现|approve|approved)(?=\s|[#＃]|工单|ticket|$)",
     re.IGNORECASE,
 )
 _VIEW = re.compile(
@@ -52,6 +64,12 @@ class AppendCommand:
 
 @dataclass(frozen=True)
 class ApproveCommand:
+    ticket_id: int
+    mode: str
+
+
+@dataclass(frozen=True)
+class UnclearApproval:
     ticket_id: int
 
 
@@ -89,7 +107,8 @@ Command = (
     CreateCommand
     | InvalidCreate
     | AppendCommand
-    | ApproveCommand
+    |     ApproveCommand
+    | UnclearApproval
     | ViewCommand
     | ListCommand
     | WhoamiCommand
@@ -99,14 +118,34 @@ Command = (
 )
 
 
+def _approval_command(message: str) -> ApproveCommand | UnclearApproval | None:
+    """Match one exact approval form. Anything else that looks like approval stays unclear."""
+
+    worktree = _APPROVE_WORKTREE_PR.match(message)
+    if worktree:
+        return ApproveCommand(ticket_id=int(worktree.group(1)), mode="worktree_pr")
+    pull_request = _APPROVE_PR.match(message)
+    if pull_request:
+        return ApproveCommand(ticket_id=int(pull_request.group(1)), mode="pr")
+    fixed = _APPROVE_FIXED.match(message)
+    if fixed:
+        return ApproveCommand(ticket_id=int(fixed.group(1)), mode="fixed")
+    if not _APPROVAL_ATTEMPT.match(message):
+        return None
+    ticket_ids = tuple(dict.fromkeys(int(value) for value in _TICKET_ID.findall(message)))
+    if len(ticket_ids) == 1:
+        return UnclearApproval(ticket_id=ticket_ids[0])
+    return None
+
+
 def parse_command(text: str) -> Command:
     message = normalize_message(text)
     if not message:
         return HelpCommand()
 
-    approved = _APPROVE.match(message)
-    if approved:
-        return ApproveCommand(ticket_id=int(approved.group(1)))
+    approval = _approval_command(message)
+    if approval is not None:
+        return approval
 
     viewed = _VIEW.match(message)
     if viewed:

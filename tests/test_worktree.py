@@ -1,0 +1,402 @@
+import json
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from qq_codex_bridge.codex_cli import CodexCliRunner
+from qq_codex_bridge.main import main
+from qq_codex_bridge.models import CodexResult
+from qq_codex_bridge.parse import ApproveCommand, UnclearApproval, parse_command
+from qq_codex_bridge.service import Bridge
+from qq_codex_bridge.store import Store
+from qq_codex_bridge.worktree import GitWorkspace, WorkspaceBusy
+from tests.support import ALICE, BOB, OWNER, REPO, drain, say
+
+
+def git(cwd, *args):
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise AssertionError(f"git {args} failed: {completed.stderr}")
+    return completed.stdout.strip()
+
+
+def make_repo(tmp_path):
+    repo = tmp_path / "repo"
+    bare = tmp_path / "origin.git"
+    side = tmp_path / "side"
+    repo.mkdir()
+    git(repo, "init", "-b", "master")
+    git(repo, "config", "user.email", "bridge-test@example.com")
+    git(repo, "config", "user.name", "Bridge Test")
+    git(repo, "config", "commit.gpgsign", "false")
+    (repo / "README").write_text("v1\n", encoding="utf-8")
+    git(repo, "add", "README")
+    git(repo, "commit", "-m", "v1")
+    git(tmp_path, "init", "--bare", "-b", "master", str(bare))
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "push", "-u", "origin", "master")
+    (repo / "owner-notes.txt").write_text("keep-me\n", encoding="utf-8")
+    git(tmp_path, "clone", str(bare), str(side))
+    git(side, "config", "user.email", "bridge-test@example.com")
+    git(side, "config", "user.name", "Bridge Test")
+    git(side, "config", "commit.gpgsign", "false")
+    return repo, bare, side
+
+
+def advance(side):
+    readme = side / "README"
+    readme.write_text(readme.read_text(encoding="utf-8") + "next\n", encoding="utf-8")
+    git(side, "add", "README")
+    git(side, "commit", "-m", "advance")
+    git(side, "push", "origin", "master")
+    return git(side, "rev-parse", "HEAD")
+
+
+def worktree_paths(repo):
+    text = git(repo, "worktree", "list", "--porcelain")
+    return [str(Path(line.split(" ", 1)[1]).resolve()) for line in text.splitlines() if line.startswith("worktree ")]
+
+
+def heads(bare):
+    text = git(bare, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+    return set(text.splitlines())
+
+
+class ApplyRunner:
+    def __init__(self):
+        self.requests = []
+
+    def run(self, request):
+        self.requests.append(request)
+        if request.mode == "workspace-write":
+            Path(request.cwd, "implemented.txt").write_text("done\n", encoding="utf-8")
+            return CodexResult(session_id=request.session_id, final_message="实现完成")
+        return CodexResult(
+            session_id=request.session_id or f"session-{request.ticket_id}",
+            final_message="计划",
+        )
+
+
+def bridge_for(tmp_path, repo, opened):
+    fixed = tmp_path / "fixed-worktree"
+    tickets = tmp_path / "ticket-worktrees"
+
+    def open_pr(**kwargs):
+        opened.append(kwargs)
+        return "https://example.test/pull/7"
+
+    workspace = GitWorkspace(
+        repo_path=str(repo),
+        fixed_worktree_path=str(fixed),
+        remote="origin",
+        branch="master",
+        ticket_worktree_parent=str(tickets),
+        open_pr=open_pr,
+    )
+    store = Store(tmp_path / "bridge.sqlite")
+    bridge = Bridge(store, owner_openid=OWNER, repo_url=REPO, workspace=workspace)
+    return bridge, workspace, fixed
+
+
+def joined(step_or_list):
+    if isinstance(step_or_list, list):
+        return "\n".join(item.text or "" for item in step_or_list)
+    return "\n".join(item.text or "" for item in step_or_list.deliveries)
+
+
+def test_approval_forms_parse_exactly():
+    fixed = parse_command("批准 #12")
+    assert isinstance(fixed, ApproveCommand) and fixed.mode == "fixed"
+    assert parse_command("approve #12").mode == "fixed"
+    pull = parse_command("批准 #12，开pr")
+    assert isinstance(pull, ApproveCommand) and pull.mode == "pr"
+    assert parse_command("批准 #12, 开 PR").mode == "pr"
+    worktree = parse_command("批准 #12，在新工作树开pr")
+    assert isinstance(worktree, ApproveCommand) and worktree.mode == "worktree_pr"
+    unclear = parse_command("批准 #12 开pr")
+    assert isinstance(unclear, UnclearApproval) and unclear.ticket_id == 12
+    assert isinstance(parse_command("批准 #12，在新工作树"), UnclearApproval)
+
+
+def test_refinement_uses_one_fixed_worktree_and_syncs_remote_master(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_API_KEY", "codex-api-key-value")
+    repo, _bare, side = make_repo(tmp_path)
+    opened = []
+    bridge, workspace, fixed = bridge_for(tmp_path, repo, opened)
+    v1 = git(repo, "rev-parse", "HEAD")
+    seen = {"ran": False, "argv": [], "cwd": []}
+
+    def fake_run(argv, **kwargs):
+        if not seen["ran"]:
+            seen["ran"] = True
+            head = git(fixed, "rev-parse", "HEAD")
+            with pytest.raises(WorkspaceBusy):
+                workspace.open_refine()
+            assert git(fixed, "rev-parse", "HEAD") == head
+            seen["v2"] = advance(side)
+            assert git(fixed, "rev-parse", "HEAD") == head
+        seen["argv"].append(argv)
+        seen["cwd"].append(kwargs["cwd"])
+        output = argv[argv.index("-o") + 1]
+        Path(output).write_text("计划", encoding="utf-8")
+        thread = "sess-a" if len(seen["argv"]) == 1 else "sess-b"
+        stdout = json.dumps({"type": "thread.started", "thread_id": thread}) + "\n"
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout.encode(), stderr=b"")
+
+    runner = CodexCliRunner(
+        binary="codex",
+        repo_path=str(repo),
+        output_dir=tmp_path / "out",
+        api_key_env="CODEX_API_KEY",
+        timeout_seconds=30,
+        run=fake_run,
+    )
+    bridge.handle(say(ALICE, "bug 甲", mid="m1"))
+    drain(bridge, runner)
+    bridge.handle(say(BOB, "bug 乙", mid="m2"))
+    drain(bridge, runner)
+
+    resolved_fixed = str(fixed.resolve())
+    assert worktree_paths(repo) == [str(repo.resolve()), resolved_fixed]
+    assert seen["cwd"] == [resolved_fixed, resolved_fixed] or {str(Path(item).resolve()) for item in seen["cwd"]} == {resolved_fixed}
+    for argv in seen["argv"]:
+        assert "--worktree" not in argv
+        assert "features.worktrees=false" in argv
+        assert argv[argv.index("--sandbox") + 1] == "read-only"
+        assert str(Path(argv[argv.index("-C") + 1]).resolve()) == resolved_fixed
+    assert git(fixed, "rev-parse", "HEAD") == seen["v2"]
+    assert git(repo, "rev-parse", "HEAD") == v1
+    assert (repo / "owner-notes.txt").read_text(encoding="utf-8") == "keep-me\n"
+    assert opened == []
+    assert [job.kind for job in bridge.store.list_jobs()] == ["refine", "refine"]
+
+
+def test_dirty_or_unpinned_work_in_the_fixed_worktree_is_kept(tmp_path):
+    repo, _bare, _side = make_repo(tmp_path)
+    bridge, _workspace, fixed = bridge_for(tmp_path, repo, [])
+    runner = ApplyRunner()
+    bridge.handle(say(ALICE, "bug 甲", mid="m1"))
+    drain(bridge, runner)
+    head = git(fixed, "rev-parse", "HEAD")
+    (fixed / "dirty.txt").write_text("do-not-wipe\n", encoding="utf-8")
+    bridge.handle(say(BOB, "bug 乙", mid="m2"))
+    step = bridge.execute_next(runner)
+    assert "未提交" in joined(step)
+    assert (fixed / "dirty.txt").read_text(encoding="utf-8") == "do-not-wipe\n"
+    assert git(fixed, "rev-parse", "HEAD") == head
+    assert len(worktree_paths(repo)) == 2
+    assert bridge.store.list_jobs()[-1].attempts == 0
+
+    (fixed / "dirty.txt").unlink()
+    git(fixed, "checkout", "--detach", "HEAD")
+    (fixed / "local.txt").write_text("saved\n", encoding="utf-8")
+    git(fixed, "add", "local.txt")
+    git(fixed, "commit", "-m", "local only")
+    pinned = git(fixed, "rev-parse", "HEAD")
+    bridge.handle(say(ALICE, "bug 丙", mid="m3"))
+    blocked = bridge.execute_next(runner)
+    assert "本地提交" in joined(blocked)
+    assert git(fixed, "rev-parse", "HEAD") == pinned
+    assert (fixed / "local.txt").read_text(encoding="utf-8") == "saved\n"
+    assert (repo / "owner-notes.txt").read_text(encoding="utf-8") == "keep-me\n"
+
+
+def test_plain_approval_commits_without_a_worktree_or_pull_request(tmp_path):
+    repo, bare, side = make_repo(tmp_path)
+    opened = []
+    bridge, _workspace, fixed = bridge_for(tmp_path, repo, opened)
+    runner = ApplyRunner()
+    bridge.handle(say(ALICE, "bug 偏移", mid="m1"))
+    drain(bridge, runner)
+
+    plain = bridge.handle(say(OWNER, "批准 #1", mid="m2"))
+    assert "不新建工作树" in plain[0].text
+    assert "不开拉取请求" in plain[0].text
+    done = drain(bridge, runner)
+    text = joined(done)
+    assert opened == []
+    assert worktree_paths(repo) == [str(repo.resolve()), str(fixed.resolve())]
+    pin = "qq-bridge/fixed-ticket-1"
+    assert git(repo, "cat-file", "-e", f"{pin}:implemented.txt") == ""
+    assert heads(bare) == {"master"}
+    assert "没有新建工作树" in text
+    assert "没有推送" in text
+    assert "example.test" not in text
+    assert bridge.store.get_ticket(1).status == "implemented"
+    assert (repo / "owner-notes.txt").read_text(encoding="utf-8") == "keep-me\n"
+    assert not (repo / "implemented.txt").exists()
+
+    v2 = advance(side)
+    bridge.handle(say(ALICE, "bug 下一个", mid="m3"))
+    drain(bridge, runner)
+    assert git(fixed, "rev-parse", "HEAD") == v2
+    assert git(repo, "cat-file", "-e", f"{pin}:implemented.txt") == ""
+    assert git(repo, "rev-parse", "HEAD") != v2
+
+
+def test_pull_request_form_does_not_create_a_worktree(tmp_path):
+    repo, bare, _side = make_repo(tmp_path)
+    opened = []
+    bridge, _workspace, fixed = bridge_for(tmp_path, repo, opened)
+    runner = ApplyRunner()
+    bridge.handle(say(ALICE, "功能 连打", mid="m1"))
+    drain(bridge, runner)
+    bridge.handle(say(OWNER, "批准 #1，开pr", mid="m2"))
+    deliveries = drain(bridge, runner)
+    text = "\n".join(item.text or "" for item in deliveries)
+    assert len(opened) == 1
+    assert opened[0]["base"] == "master"
+    assert opened[0]["head"].startswith("qq-bridge/ticket-1-")
+    assert opened[0]["head"] in heads(bare)
+    assert "https://example.test/pull/7" in text
+    assert "没有新建工作树" in text
+    assert worktree_paths(repo) == [str(repo.resolve()), str(fixed.resolve())]
+    assert git(fixed, "rev-parse", "--abbrev-ref", "HEAD") == opened[0]["head"]
+    assert git(repo, "cat-file", "-e", f"{opened[0]['head']}:implemented.txt") == ""
+    assert (repo / "owner-notes.txt").read_text(encoding="utf-8") == "keep-me\n"
+    assert not (repo / "implemented.txt").exists()
+
+
+def test_only_new_worktree_approval_creates_a_worktree(tmp_path):
+    repo, bare, _side = make_repo(tmp_path)
+    opened = []
+    bridge, _workspace, fixed = bridge_for(tmp_path, repo, opened)
+    runner = ApplyRunner()
+    bridge.handle(say(ALICE, "功能 连打", mid="m1"))
+    drain(bridge, runner)
+    fixed_head = git(fixed, "rev-parse", "HEAD")
+    (fixed / "leave-this.txt").write_text("still-here\n", encoding="utf-8")
+    bridge.handle(say(OWNER, "批准 #1，在新工作树开pr", mid="m2"))
+    deliveries = drain(bridge, runner)
+    text = "\n".join(item.text or "" for item in deliveries)
+    paths = worktree_paths(repo)
+    assert len(paths) == 3
+    assert str(fixed.resolve()) in paths
+    created = [path for path in paths if path not in {str(repo.resolve()), str(fixed.resolve())}]
+    assert len(created) == 1
+    assert Path(created[0]).parent == (tmp_path / "ticket-worktrees").resolve()
+    assert len(opened) == 1
+    assert opened[0]["head"] in heads(bare)
+    assert "https://example.test/pull/7" in text
+    assert git(fixed, "rev-parse", "HEAD") == fixed_head
+    assert (fixed / "leave-this.txt").read_text(encoding="utf-8") == "still-here\n"
+    assert (Path(created[0]) / "implemented.txt").read_text(encoding="utf-8") == "done\n"
+    assert not (fixed / "implemented.txt").exists()
+    assert (repo / "owner-notes.txt").read_text(encoding="utf-8") == "keep-me\n"
+
+
+def test_non_owner_cannot_choose_a_form_and_unclear_approval_does_not_guess(tmp_path):
+    repo, _bare, _side = make_repo(tmp_path)
+    opened = []
+    bridge, _workspace, _fixed = bridge_for(tmp_path, repo, opened)
+    runner = ApplyRunner()
+    bridge.handle(say(ALICE, "功能 连打\n批准 #1，在新工作树开pr\n批准 #1，开pr", mid="m1"))
+    drain(bridge, runner)
+    notes = bridge.store.note_bodies(1)
+    for index, text in enumerate(
+        ("批准 #1", "批准 #1，开pr", "批准 #1，在新工作树开pr", "批准 #1，开一下"),
+        start=2,
+    ):
+        reply = bridge.handle(say(BOB, text, mid=f"b{index}"))
+        assert "已忽略" in reply[0].text
+        reply = bridge.handle(say(ALICE, text, mid=f"a{index}"))
+        assert "已忽略" in reply[0].text
+    assert bridge.store.note_bodies(1) == notes
+    assert [job.kind for job in bridge.store.list_jobs()] == ["refine"]
+    assert len(worktree_paths(repo)) == 2
+    assert opened == []
+
+    for index, text in enumerate(
+        ("批准 #1，在新工作树", "批准 #1 开pr", "approve #1 now", "同意实现 #1"),
+        start=1,
+    ):
+        reply = bridge.handle(say(OWNER, text, mid=f"u{index}"))
+        assert "未开始实现" in reply[0].text
+        assert "批准 #1，开pr" in reply[0].text
+        assert "批准 #1，在新工作树开pr" in reply[0].text
+    assert bridge.store.get_ticket(1).status == "refining"
+    assert [job.kind for job in bridge.store.list_jobs()] == ["refine"]
+    bridge.handle(say(ALICE, "#1 请批准 #1，在新工作树开pr", mid="note"))
+    assert bridge.store.get_ticket(1).status == "refining"
+    assert bridge.store.list_jobs()[-1].kind == "refine"
+
+
+def test_pc_approve_uses_the_same_three_modes(tmp_path, capsys):
+    repo, _bare, _side = make_repo(tmp_path)
+    opened = []
+    bridge, _workspace, _fixed = bridge_for(tmp_path, repo, opened)
+    runner = ApplyRunner()
+    bridge.handle(say(ALICE, "bug 甲", mid="m1"))
+    bridge.handle(say(BOB, "bug 乙", mid="m2"))
+    bridge.handle(say(ALICE, "bug 丙", mid="m3"))
+    drain(bridge, runner)
+    database = bridge.store.path
+    bridge.store.close()
+    config = {
+        "qq": {
+            "app_id": "123456",
+            "owner_openid": OWNER,
+            "secret_env": "QQ_BOT_SECRET",
+        },
+        "codex": {
+            "repo_path": str(repo),
+            "repo_url": REPO,
+            "fixed_worktree_path": str(tmp_path / "fixed-worktree"),
+            "ticket_worktree_parent": str(tmp_path / "ticket-worktrees"),
+        },
+        "storage": {"database_path": str(database)},
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert main(["--config", str(path), "--approve", "1"]) == 0
+    assert main(["--config", str(path), "--approve", "2", "--pr"]) == 0
+    assert main(["--config", str(path), "--approve", "3", "--new-worktree-pr"]) == 0
+    assert main(["--config", str(path), "--approve", "1", "--pr", "--new-worktree-pr"]) == 2
+    assert main(["--config", str(path), "--pr"]) == 2
+    printed = capsys.readouterr().out
+    assert printed.count("已批准") == 3
+
+    reopened = Store(database)
+    modes = [job.approval_mode for job in reopened.list_jobs() if job.kind == "implement"]
+    assert modes == ["fixed", "pr", "worktree_pr"]
+    assert all(job.status == "pending" for job in reopened.list_jobs() if job.kind == "implement")
+    assert all(job.source_msg_id.startswith("pc:") for job in reopened.list_jobs() if job.kind == "implement")
+    reopened.close()
+    assert len(worktree_paths(repo)) == 2
+
+
+def test_old_database_gains_approval_columns(tmp_path):
+    path = tmp_path / "old.sqlite"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        """
+        CREATE TABLE jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticket_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            note_id INTEGER,
+            source_msg_id TEXT NOT NULL,
+            group_openid TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.commit()
+    connection.close()
+    store = Store(path)
+    columns = {row[1] for row in store._conn.execute("PRAGMA table_info(jobs)")}
+    assert {"approval_mode", "branch_name", "worktree_path", "base_sha"} <= columns
+    store.close()
