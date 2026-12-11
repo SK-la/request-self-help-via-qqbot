@@ -1,0 +1,65 @@
+"""Choose how a Codex conclusion is posted back to the group.
+
+The 500-character feature threshold counts Unicode code points (`len` of a
+Python `str`), not UTF-8 bytes. A Chinese reply of 500 characters is 1500
+bytes and still fits in chat; counting bytes would push ordinary Chinese
+plans into files. Bug conclusions stay chat text even when they are longer
+than 500 characters. Very long bug text is split into several chat messages
+so one bubble stays within a practical platform size, and each part repeats
+the ticket id.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+FEATURE_INLINE_MAX_CHARS = 500
+BUG_TEXT_CHUNK_CHARS = 1800
+
+
+@dataclass(frozen=True)
+class TextReply:
+    text: str
+    ticket_id: int
+
+
+@dataclass(frozen=True)
+class FileReply:
+    caption: str
+    filename: str
+    markdown: str
+    ticket_id: int
+
+
+def format_codex_reply(
+    kind: str,
+    ticket_id: int,
+    body: str,
+    *,
+    inline_max_chars: int = FEATURE_INLINE_MAX_CHARS,
+) -> TextReply | FileReply:
+    conclusion = (body or "").strip() or "（Codex 没有返回正文。）"
+    if kind == "bug" or len(conclusion) <= inline_max_chars:
+        return TextReply(text=f"#{ticket_id}\n{conclusion}", ticket_id=ticket_id)
+    filename = f"ticket-{ticket_id}.md"
+    markdown = f"# 工单 #{ticket_id}\n\n{conclusion}\n"
+    caption = (
+        f"#{ticket_id} 功能需求的回复有 {len(conclusion)} 个字符，"
+        f"超过 {inline_max_chars} 个字符，已改为 Markdown 文件。"
+    )
+    return FileReply(caption=caption, filename=filename, markdown=markdown, ticket_id=ticket_id)
+
+
+def chunk_bug_text(text: str, ticket_id: int, *, chunk_chars: int = BUG_TEXT_CHUNK_CHARS) -> list[str]:
+    """Split a bug conclusion into text parts. Never produces a file."""
+
+    if len(text) <= chunk_chars:
+        return [text]
+    prefix = f"#{ticket_id}\n"
+    body = text[len(prefix) :] if text.startswith(prefix) else text
+    room = chunk_chars - len(prefix) - 12
+    if room < 200:
+        room = 200
+    parts = [body[index : index + room] for index in range(0, len(body), room)] or [body]
+    total = len(parts)
+    return [f"{prefix}({index}/{total})\n{part}" for index, part in enumerate(parts, start=1)]

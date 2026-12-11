@@ -1,0 +1,539 @@
+"""SQLite persistence for tickets, notes, Codex jobs, and passive-reply budgets.
+
+The file is the local queue. If the process stops, pending jobs and unused
+reply state are still here when it starts again.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+
+from qq_codex_bridge.models import Job, Note, Ticket, TicketKind
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tickets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    submitter_openid TEXT NOT NULL,
+    group_openid TEXT NOT NULL,
+    status TEXT NOT NULL,
+    codex_session_id TEXT,
+    last_reply TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id INTEGER NOT NULL,
+    sender_openid TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (ticket_id) REFERENCES tickets(id)
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    note_id INTEGER,
+    source_msg_id TEXT NOT NULL,
+    group_openid TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (ticket_id) REFERENCES tickets(id)
+);
+CREATE TABLE IF NOT EXISTS seen_messages (
+    message_id TEXT PRIMARY KEY,
+    seen_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reply_budget (
+    msg_id TEXT PRIMARY KEY,
+    used INTEGER NOT NULL,
+    received_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gateway_cursor (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    session_id TEXT,
+    seq INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
+CREATE INDEX IF NOT EXISTS idx_notes_ticket ON notes(ticket_id, id);
+"""
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _parse_iso(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+class Store:
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.executescript(_SCHEMA)
+        self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def requeue_running_jobs(self) -> int:
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE jobs SET status = 'pending', updated_at = ? WHERE status = 'running'",
+                (_iso(utc_now()),),
+            )
+            self._conn.commit()
+            return cursor.rowcount
+
+    def has_seen(self, message_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM seen_messages WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            return row is not None
+
+    def mark_seen(self, message_id: str, seen_at: datetime) -> bool:
+        """Return False when this QQ message was already accepted."""
+
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "INSERT INTO seen_messages(message_id, seen_at) VALUES (?, ?)",
+                    (message_id, _iso(seen_at)),
+                )
+                self._conn.commit()
+            except sqlite3.IntegrityError:
+                return False
+            return True
+
+    def create_ticket(
+        self,
+        *,
+        kind: TicketKind,
+        topic: str,
+        description: str,
+        submitter_openid: str,
+        group_openid: str,
+        source_msg_id: str,
+        received_at: datetime,
+    ) -> tuple[Ticket, Job]:
+        with self._lock:
+            now = _iso(utc_now())
+            received = _iso(received_at)
+            cursor = self._conn.execute(
+                """
+                INSERT INTO tickets(
+                    kind, topic, submitter_openid, group_openid, status,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'refining', ?, ?)
+                """,
+                (kind, topic, submitter_openid, group_openid, now, now),
+            )
+            ticket_id = int(cursor.lastrowid)
+            note_cursor = self._conn.execute(
+                """
+                INSERT INTO notes(ticket_id, sender_openid, body, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (ticket_id, submitter_openid, description, now),
+            )
+            job = self._insert_job_locked(
+                ticket_id=ticket_id,
+                kind="refine",
+                note_id=int(note_cursor.lastrowid),
+                source_msg_id=source_msg_id,
+                group_openid=group_openid,
+                received_at=received,
+            )
+            self._conn.commit()
+            ticket = self._ticket_by_id_locked(ticket_id)
+            assert ticket is not None
+            return ticket, job
+
+    def append_note(
+        self,
+        *,
+        ticket_id: int,
+        sender_openid: str,
+        body: str,
+        source_msg_id: str,
+        group_openid: str,
+        received_at: datetime,
+    ) -> Job:
+        with self._lock:
+            now = _iso(utc_now())
+            note_cursor = self._conn.execute(
+                """
+                INSERT INTO notes(ticket_id, sender_openid, body, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (ticket_id, sender_openid, body, now),
+            )
+            self._conn.execute(
+                """
+                UPDATE tickets
+                SET status = 'refining', updated_at = ?
+                WHERE id = ?
+                """,
+                (now, ticket_id),
+            )
+            job = self._insert_job_locked(
+                ticket_id=ticket_id,
+                kind="refine",
+                note_id=int(note_cursor.lastrowid),
+                source_msg_id=source_msg_id,
+                group_openid=group_openid,
+                received_at=_iso(received_at),
+            )
+            self._conn.commit()
+            return job
+
+    def enqueue_implement(
+        self,
+        *,
+        ticket_id: int,
+        source_msg_id: str,
+        group_openid: str,
+        received_at: datetime,
+    ) -> Job:
+        with self._lock:
+            now = _iso(utc_now())
+            self._conn.execute(
+                "UPDATE tickets SET status = 'approved', updated_at = ? WHERE id = ?",
+                (now, ticket_id),
+            )
+            job = self._insert_job_locked(
+                ticket_id=ticket_id,
+                kind="implement",
+                note_id=None,
+                source_msg_id=source_msg_id,
+                group_openid=group_openid,
+                received_at=_iso(received_at),
+            )
+            self._conn.commit()
+            return job
+
+    def get_ticket(self, ticket_id: int) -> Ticket | None:
+        with self._lock:
+            return self._ticket_by_id_locked(ticket_id)
+
+    def list_tickets(self, *, group_openid: str, submitter_openid: str | None) -> list[Ticket]:
+        with self._lock:
+            if submitter_openid is None:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM tickets
+                    WHERE group_openid = ?
+                    ORDER BY id ASC
+                    """,
+                    (group_openid,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM tickets
+                    WHERE group_openid = ? AND submitter_openid = ?
+                    ORDER BY id ASC
+                    """,
+                    (group_openid, submitter_openid),
+                ).fetchall()
+            return [self._ticket_from_row(row) for row in rows]
+
+    def note_bodies(self, ticket_id: int) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT body FROM notes WHERE ticket_id = ? ORDER BY id ASC",
+                (ticket_id,),
+            ).fetchall()
+            return [row["body"] for row in rows]
+
+    def get_note(self, note_id: int) -> Note | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+            if row is None:
+                return None
+            return Note(
+                id=row["id"],
+                ticket_id=row["ticket_id"],
+                sender_openid=row["sender_openid"],
+                body=row["body"],
+            )
+
+    def claim_next_job(self) -> Job | None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE status = 'pending'
+                ORDER BY id ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                self._conn.execute("COMMIT")
+                return None
+            now = _iso(utc_now())
+            self._conn.execute(
+                "UPDATE jobs SET status = 'running', updated_at = ? WHERE id = ?",
+                (now, row["id"]),
+            )
+            if row["kind"] == "implement":
+                self._conn.execute(
+                    """
+                    UPDATE tickets SET status = 'implementing', updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, row["ticket_id"]),
+                )
+            self._conn.execute("COMMIT")
+            claimed = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (row["id"],)).fetchone()
+            return self._job_from_row(claimed)
+
+    def complete_job(
+        self,
+        job_id: int,
+        *,
+        session_id: str | None,
+        reply_text: str,
+        implemented: bool,
+    ) -> None:
+        with self._lock:
+            now = _iso(utc_now())
+            job = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if job is None:
+                return
+            ticket = self._conn.execute(
+                "SELECT status FROM tickets WHERE id = ?",
+                (job["ticket_id"],),
+            ).fetchone()
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'done', last_error = '', updated_at = ?
+                WHERE id = ?
+                """,
+                (now, job_id),
+            )
+            current = ticket["status"] if ticket is not None else "refining"
+            if implemented:
+                status = "implemented"
+            elif current in {"approved", "implementing", "implemented"}:
+                status = current
+            else:
+                status = "refining"
+            if session_id:
+                self._conn.execute(
+                    """
+                    UPDATE tickets
+                    SET status = ?, codex_session_id = ?, last_reply = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, session_id, reply_text, now, job["ticket_id"]),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE tickets
+                    SET status = ?, last_reply = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, reply_text, now, job["ticket_id"]),
+                )
+            self._conn.commit()
+
+    def retry_job(self, job_id: int, error: str, *, burn_attempt: bool) -> int:
+        with self._lock:
+            now = _iso(utc_now())
+            if burn_attempt:
+                self._conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'pending', attempts = attempts + 1, last_error = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (error, now, job_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'pending', last_error = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (error, now, job_id),
+                )
+            self._conn.commit()
+            row = self._conn.execute("SELECT attempts FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return int(row["attempts"])
+
+    def fail_job(self, job_id: int, error: str) -> None:
+        with self._lock:
+            now = _iso(utc_now())
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'failed', last_error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (error, now, job_id),
+            )
+            self._conn.commit()
+
+    def list_jobs(self, ticket_id: int | None = None) -> list[Job]:
+        with self._lock:
+            if ticket_id is None:
+                rows = self._conn.execute("SELECT * FROM jobs ORDER BY id ASC").fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM jobs WHERE ticket_id = ? ORDER BY id ASC",
+                    (ticket_id,),
+                ).fetchall()
+            return [self._job_from_row(row) for row in rows]
+
+    def reserve_reply_slots(
+        self,
+        msg_id: str,
+        received_at: datetime,
+        slots: int,
+        *,
+        limit: int,
+        window_seconds: int,
+        now: datetime,
+    ) -> tuple[bool, int]:
+        """Reserve passive-reply slots. Return (allowed, first msg_seq).
+
+        When the window or the remaining count cannot cover every slot, no
+        slots are consumed and the caller sends a proactive message instead.
+        """
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT used, received_at FROM reply_budget WHERE msg_id = ?",
+                (msg_id,),
+            ).fetchone()
+            if row is None:
+                used = 0
+                anchor = received_at
+                self._conn.execute(
+                    "INSERT INTO reply_budget(msg_id, used, received_at) VALUES (?, 0, ?)",
+                    (msg_id, _iso(received_at)),
+                )
+            else:
+                used = int(row["used"])
+                anchor = _parse_iso(row["received_at"])
+            elapsed = (now - anchor).total_seconds()
+            if elapsed > window_seconds or used + slots > limit:
+                self._conn.commit()
+                return False, used + 1
+            self._conn.execute(
+                "UPDATE reply_budget SET used = ? WHERE msg_id = ?",
+                (used + slots, msg_id),
+            )
+            self._conn.commit()
+            return True, used + 1
+
+    def save_gateway_cursor(self, session_id: str | None, seq: int | None) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO gateway_cursor(id, session_id, seq) VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id, seq = excluded.seq
+                """,
+                (session_id, seq),
+            )
+            self._conn.commit()
+
+    def load_gateway_cursor(self) -> tuple[str | None, int | None]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT session_id, seq FROM gateway_cursor WHERE id = 1"
+            ).fetchone()
+            if row is None:
+                return None, None
+            return row["session_id"], row["seq"]
+
+    def _insert_job_locked(
+        self,
+        *,
+        ticket_id: int,
+        kind: str,
+        note_id: int | None,
+        source_msg_id: str,
+        group_openid: str,
+        received_at: str,
+    ) -> Job:
+        now = _iso(utc_now())
+        cursor = self._conn.execute(
+            """
+            INSERT INTO jobs(
+                ticket_id, kind, status, note_id, source_msg_id, group_openid,
+                received_at, attempts, last_error, created_at, updated_at
+            ) VALUES (?, ?, 'pending', ?, ?, ?, ?, 0, '', ?, ?)
+            """,
+            (ticket_id, kind, note_id, source_msg_id, group_openid, received_at, now, now),
+        )
+        row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        return self._job_from_row(row)
+
+    def _ticket_by_id_locked(self, ticket_id: int) -> Ticket | None:
+        row = self._conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if row is None:
+            return None
+        return self._ticket_from_row(row)
+
+    def _ticket_from_row(self, row: sqlite3.Row) -> Ticket:
+        count = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM notes WHERE ticket_id = ?",
+            (row["id"],),
+        ).fetchone()
+        return Ticket(
+            id=row["id"],
+            kind=row["kind"],
+            topic=row["topic"],
+            submitter_openid=row["submitter_openid"],
+            group_openid=row["group_openid"],
+            status=row["status"],
+            codex_session_id=row["codex_session_id"],
+            note_count=int(count["n"]),
+        )
+
+    def _job_from_row(self, row: sqlite3.Row) -> Job:
+        return Job(
+            id=row["id"],
+            ticket_id=row["ticket_id"],
+            kind=row["kind"],
+            status=row["status"],
+            note_id=row["note_id"],
+            source_msg_id=row["source_msg_id"],
+            group_openid=row["group_openid"],
+            received_at=_parse_iso(row["received_at"]),
+            attempts=row["attempts"],
+            last_error=row["last_error"],
+        )

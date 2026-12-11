@@ -1,0 +1,29 @@
+{
+  "qq": {
+    "app_id": "YOUR_APP_ID",
+    "secret_env": "QQ_BOT_SECRET",
+    "owner_openid": "YOUR_OWNER_OPENID",
+    "sandbox": false,
+    "api_base": "https://api.sgroup.qq.com",
+    "token_url": "https://bots.qq.com/app/getAppAccessToken",
+    "group_openids": [],
+    "passive_reply_limit": 5,
+    "passive_reply_window_seconds": 3600
+  },
+  "codex": {
+    "bin": "codex",
+    "repo_path": "C:\\src\\Ez2Lazer",
+    "repo_url": "https://github.com/SK-la/Ez2Lazer",
+    "api_key_env": "CODEX_API_KEY",
+    "model": "",
+    "provider_name": "",
+    "provider_base_url": "",
+    "timeout_seconds": 1800
+  },
+  "storage": {
+    "database_path": "data/bridge.sqlite"
+  },
+  "limits": {
+    "feature_inline_max_chars": 500
+  }
+}
