@@ -391,8 +391,10 @@ def test_shishi_then_open_pr_replies_with_the_result(tmp_path):
     deliveries = drain(bridge, runner)
     text = joined(deliveries)
     assert runner.requests[-1].mode == "workspace-write"
-    assert "Reply with the result only." in runner.requests[-1].prompt
-    assert "Do not write another plan." in runner.requests[-1].prompt
+    assert "Reply with the result only." not in runner.requests[-1].prompt
+    assert "Do not write another plan." not in runner.requests[-1].prompt
+    assert "leave the workspace unchanged" not in runner.requests[-1].prompt
+    assert "Do not create a git worktree." in runner.requests[-1].prompt
     assert "It is not an approval." not in runner.requests[-1].prompt
     assert runner.requests[-1].prompt.endswith("#1 实施，做完开pr")
     assert "实现完成" in text

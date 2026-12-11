@@ -96,8 +96,10 @@ def test_only_the_owner_phrase_starts_implementation(tmp_path):
     assert implement.mode == "workspace-write"
     assert implement.session_id == "session-1"
     assert implement.prompt.endswith("#1 实施，做完开pr")
-    assert "Reply with the result only." in implement.prompt
-    assert "Do not write another plan." in implement.prompt
+    assert "Reply with the result only." not in implement.prompt
+    assert "Do not write another plan." not in implement.prompt
+    assert "leave the workspace unchanged" not in implement.prompt
+    assert "Do not create a git worktree." in implement.prompt
     assert "It is not an approval." not in implement.prompt
     assert "改了偏移。" in done[-1].text
     assert "只读计划" not in (done[-1].text or "")

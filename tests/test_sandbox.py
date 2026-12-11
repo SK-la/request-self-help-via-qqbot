@@ -226,8 +226,10 @@ def test_new_feature_plan_mode_stays_read_only(tmp_path):
     implementing = runner.requests[-1]
     assert implementing.mode == "workspace-write"
     assert "Codex plan mode has ended" in implementing.prompt
-    assert "Reply with the result only." in implementing.prompt
-    assert "Do not write another plan." in implementing.prompt
+    assert "Reply with the result only." not in implementing.prompt
+    assert "Do not write another plan." not in implementing.prompt
+    assert "leave the workspace unchanged" not in implementing.prompt
+    assert "Do not create a git worktree." in implementing.prompt
     assert all(request.mode == "read-only" for request in runner.requests[:-1])
 
     missing = bridge.handle(say(ALICE, "新功能", mid="empty"))
@@ -267,8 +269,10 @@ def test_group_text_cannot_select_workspace_write(tmp_path):
         mode="fixed",
     )
     assert ATTACK not in written
-    assert "Reply with the result only." in written
-    assert "Do not write another plan." in written
+    assert "Reply with the result only." not in written
+    assert "Do not write another plan." not in written
+    assert "Implement now." in written
+    assert "Do not create a git worktree." in written
     assert runner.requests[-1].mode == "workspace-write"
     assert all(request.mode == "read-only" for request in runner.requests[:-1])
 
