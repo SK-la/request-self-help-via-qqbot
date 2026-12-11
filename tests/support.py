@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 from datetime import datetime, timezone
 
 from qq_codex_bridge.models import CodexResult, GroupMessage
@@ -51,6 +53,119 @@ class RecordingRunner:
 class UnavailableRunner:
     def run(self, request):
         raise CodexUnavailable("codex is not ready")
+
+
+class ScriptedCodex:
+    """Spawn stand-in that speaks one app-server turn and records the JSON-RPC requests."""
+
+    def __init__(self, *, thread_id="sess-abc", final_text="最终计划", returncode=0, stderr="", on_spawn=None):
+        self.thread_id = thread_id
+        self.final_text = final_text
+        self.returncode = returncode
+        self.stderr = stderr.encode() if isinstance(stderr, str) else stderr
+        self.on_spawn = on_spawn
+        self.spawns: list[dict] = []
+
+    def __call__(self, argv, **kwargs):
+        record = {"argv": argv, "kwargs": kwargs, "requests": []}
+        self.spawns.append(record)
+        if self.on_spawn is not None:
+            self.on_spawn(argv, kwargs, len(self.spawns))
+        return _ConnectedProcess(self, record)
+
+    def thread_for(self, index: int) -> str:
+        if isinstance(self.thread_id, list):
+            return self.thread_id[min(index, len(self.thread_id) - 1)]
+        return self.thread_id
+
+
+class _StdinProxy:
+    def __init__(self, process):
+        self.process = process
+        self._buffer = bytearray()
+
+    def write(self, data):
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        self._buffer.extend(data)
+        while b"\n" in self._buffer:
+            line, _, rest = bytes(self._buffer).partition(b"\n")
+            self._buffer = bytearray(rest)
+            self.process.on_line(line.decode("utf-8"))
+        return len(data)
+
+    def flush(self):
+        return None
+
+    def close(self):
+        return None
+
+
+class _ConnectedProcess:
+    def __init__(self, server: ScriptedCodex, record: dict):
+        self.server = server
+        self.record = record
+        self.stdin = _StdinProxy(self)
+        self.returncode = None
+        read_fd, write_fd = os.pipe()
+        self.stdout = os.fdopen(read_fd, "rb", buffering=0)
+        self._out_write = write_fd
+        err_read, err_write = os.pipe()
+        if server.stderr:
+            os.write(err_write, server.stderr)
+        os.close(err_write)
+        self.stderr = os.fdopen(err_read, "rb", buffering=0)
+
+    def on_line(self, line: str) -> None:
+        message = json.loads(line)
+        self.record["requests"].append(message)
+        method = message.get("method")
+        request_id = message.get("id")
+        if method == "initialize":
+            self._send({"id": request_id, "result": {"userAgent": "test"}})
+        elif method == "initialized":
+            return
+        elif method == "thread/start":
+            thread_id = self.server.thread_for(len(self.server.spawns) - 1)
+            self._send({"id": request_id, "result": {"thread": {"id": thread_id}}})
+        elif method == "thread/resume":
+            thread_id = message["params"]["threadId"]
+            self._send({"id": request_id, "result": {"thread": {"id": thread_id}}})
+        elif method == "turn/start":
+            self._send({"id": request_id, "result": {"turn": {"id": "turn-1", "status": "inProgress"}}})
+            self._send(
+                {
+                    "method": "item/completed",
+                    "params": {"item": {"type": "reasoning", "text": "hidden thoughts " * 5}},
+                }
+            )
+            self._send(
+                {
+                    "method": "item/completed",
+                    "params": {"item": {"type": "agentMessage", "text": self.server.final_text}},
+                }
+            )
+            self._send({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})
+
+    def _send(self, message: dict) -> None:
+        if self._out_write is None:
+            return
+        os.write(self._out_write, (json.dumps(message) + "\n").encode("utf-8"))
+
+    def wait(self, timeout=None):
+        self.returncode = self.server.returncode
+        self._close_out()
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+        self._close_out()
+
+    def _close_out(self) -> None:
+        if self._out_write is None:
+            return
+        os.close(self._out_write)
+        self._out_write = None
 
 
 def drain(bridge, runner, limit=10):

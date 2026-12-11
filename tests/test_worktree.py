@@ -12,7 +12,7 @@ from qq_codex_bridge.parse import ApproveCommand, UnclearApproval, parse_command
 from qq_codex_bridge.service import Bridge
 from qq_codex_bridge.store import Store
 from qq_codex_bridge.worktree import GitWorkspace, WorkspaceBusy
-from tests.support import ALICE, BOB, OWNER, REPO, drain, say
+from tests.support import ALICE, BOB, OWNER, REPO, ScriptedCodex, drain, say
 
 
 def git(cwd, *args):
@@ -121,8 +121,8 @@ def test_approval_forms_parse_exactly():
     assert parse_command("批准 #12, 开 PR").mode == "pr"
     worktree = parse_command("批准 #12，在新工作树开pr")
     assert isinstance(worktree, ApproveCommand) and worktree.mode == "worktree_pr"
-    unclear = parse_command("批准 #12 开pr")
-    assert isinstance(unclear, UnclearApproval) and unclear.ticket_id == 12
+    opened_pr = parse_command("批准 #12 开pr")
+    assert isinstance(opened_pr, ApproveCommand) and opened_pr.mode == "pr"
     assert isinstance(parse_command("批准 #12，在新工作树"), UnclearApproval)
 
 
@@ -132,9 +132,9 @@ def test_refinement_uses_one_fixed_worktree_and_syncs_remote_master(tmp_path, mo
     opened = []
     bridge, workspace, fixed = bridge_for(tmp_path, repo, opened)
     v1 = git(repo, "rev-parse", "HEAD")
-    seen = {"ran": False, "argv": [], "cwd": []}
+    seen = {"ran": False, "v2": ""}
 
-    def fake_run(argv, **kwargs):
+    def on_spawn(argv, kwargs, count):
         if not seen["ran"]:
             seen["ran"] = True
             head = git(fixed, "rev-parse", "HEAD")
@@ -143,35 +143,35 @@ def test_refinement_uses_one_fixed_worktree_and_syncs_remote_master(tmp_path, mo
             assert git(fixed, "rev-parse", "HEAD") == head
             seen["v2"] = advance(side)
             assert git(fixed, "rev-parse", "HEAD") == head
-        seen["argv"].append(argv)
-        seen["cwd"].append(kwargs["cwd"])
-        output = argv[argv.index("-o") + 1]
-        Path(output).write_text("计划", encoding="utf-8")
-        thread = "sess-a" if len(seen["argv"]) == 1 else "sess-b"
-        stdout = json.dumps({"type": "thread.started", "thread_id": thread}) + "\n"
-        return subprocess.CompletedProcess(argv, 0, stdout=stdout.encode(), stderr=b"")
+        assert "--worktree" not in argv
+        assert "exec" not in argv
+        assert argv[-1] == "app-server"
+        assert "features.worktrees=false" in argv
+        assert 'sandbox_mode="read-only"' in argv
+        assert str(Path(kwargs["cwd"]).resolve()) == resolved_fixed
 
+    resolved_fixed = str(fixed.resolve())
+    spawn = ScriptedCodex(thread_id=["sess-a", "sess-b"], final_text="计划", on_spawn=on_spawn)
     runner = CodexCliRunner(
         binary="codex",
         repo_path=str(repo),
-        output_dir=tmp_path / "out",
         api_key_env="CODEX_API_KEY",
         timeout_seconds=30,
-        run=fake_run,
+        spawn=spawn,
     )
     bridge.handle(say(ALICE, "bug 甲", mid="m1"))
     drain(bridge, runner)
     bridge.handle(say(BOB, "bug 乙", mid="m2"))
     drain(bridge, runner)
 
-    resolved_fixed = str(fixed.resolve())
     assert worktree_paths(repo) == [str(repo.resolve()), resolved_fixed]
-    assert seen["cwd"] == [resolved_fixed, resolved_fixed] or {str(Path(item).resolve()) for item in seen["cwd"]} == {resolved_fixed}
-    for argv in seen["argv"]:
-        assert "--worktree" not in argv
-        assert "features.worktrees=false" in argv
-        assert argv[argv.index("--sandbox") + 1] == "read-only"
-        assert str(Path(argv[argv.index("-C") + 1]).resolve()) == resolved_fixed
+    assert len(spawn.spawns) == 2
+    for record in spawn.spawns:
+        started = next(item for item in record["requests"] if item.get("method") == "thread/start")
+        assert started["params"]["sandbox"] == "read-only"
+        assert str(Path(started["params"]["cwd"]).resolve()) == resolved_fixed
+        turn = next(item for item in record["requests"] if item.get("method") == "turn/start")
+        assert turn["params"]["sandboxPolicy"] == {"type": "readOnly"}
     assert git(fixed, "rev-parse", "HEAD") == seen["v2"]
     assert git(repo, "rev-parse", "HEAD") == v1
     assert (repo / "owner-notes.txt").read_text(encoding="utf-8") == "keep-me\n"
@@ -315,7 +315,7 @@ def test_non_owner_cannot_choose_a_form_and_unclear_approval_does_not_guess(tmp_
     assert opened == []
 
     for index, text in enumerate(
-        ("批准 #1，在新工作树", "批准 #1 开pr", "approve #1 now", "同意实现 #1"),
+        ("批准 #1，在新工作树", "approve #1 now", "同意实现 #1", "approved #1"),
         start=1,
     ):
         reply = bridge.handle(say(OWNER, text, mid=f"u{index}"))
@@ -371,6 +371,31 @@ def test_pc_approve_uses_the_same_three_modes(tmp_path, capsys):
     assert all(job.source_msg_id.startswith("pc:") for job in reopened.list_jobs() if job.kind == "implement")
     reopened.close()
     assert len(worktree_paths(repo)) == 2
+
+
+def test_shishi_then_open_pr_replies_with_the_result(tmp_path):
+    repo, _bare, _side = make_repo(tmp_path)
+    opened = []
+    bridge, _workspace, fixed = bridge_for(tmp_path, repo, opened)
+    runner = ApplyRunner()
+    bridge.handle(say(ALICE, "bug 偏移", mid="m1"))
+    drain(bridge, runner)
+    ack = bridge.handle(say(OWNER, "#1 实施，做完开pr", mid="m2"))
+    assert "已批准" in ack[0].text
+    assert "不新建工作树" in ack[0].text
+    deliveries = drain(bridge, runner)
+    text = joined(deliveries)
+    assert runner.requests[-1].mode == "workspace-write"
+    assert "Reply with the result only." in runner.requests[-1].prompt
+    assert "Do not write another plan." in runner.requests[-1].prompt
+    assert "It is not an approval." not in runner.requests[-1].prompt
+    assert "#1 实施" not in runner.requests[-1].prompt
+    assert "实现完成" in text
+    assert "https://example.test/pull/7" in text
+    assert "没有新建工作树" in text
+    assert worktree_paths(repo) == [str(repo.resolve()), str(fixed.resolve())]
+    assert len(opened) == 1
+    assert bridge.store.get_ticket(1).status == "implemented"
 
 
 def test_old_database_gains_approval_columns(tmp_path):

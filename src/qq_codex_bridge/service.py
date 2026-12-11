@@ -31,26 +31,32 @@ from qq_codex_bridge.replies import FileReply, chunk_bug_text, format_codex_repl
 from qq_codex_bridge.store import Store, utc_now
 from qq_codex_bridge.worktree import WorkspaceBlocked, WorkspaceBusy, WorkspaceFailed
 
+_APPROVAL_EXAMPLES = (
+    "#12 实施\n"
+    "#12 实施，做完开pr\n"
+    "实施 #12\n"
+    "批准 #12\n"
+    "批准 #12，开pr\n"
+    "批准 #12，在新工作树开pr"
+)
 _HELP = (
     "新开工单请写明类型和标题，例如：新功能 连打判定，改进 判定音效，或 bug 谱面偏移。\n"
     "新功能会只读细化，并按计划模式给出实现计划，不改代码。改进沿用原来的功能需求细化。\n"
     "原来的写法仍然有效，细化方式和改进相同：功能、功能需求、feature request、feature、feat、需求、fr。\n"
     "补充时必须带上工单号，例如 #12 补充复现步骤。没有工单号的群消息不会进入任何工单。\n"
     "同一个人可以有多张工单，只能用工单号区分。\n"
-    "实现只能由所有者批准，并且要写成下面三种之一：\n"
-    "批准 #12\n"
-    "批准 #12，开pr\n"
-    "批准 #12，在新工作树开pr"
+    "实现只能由所有者发起，整句就是指令，例如：\n"
+    f"{_APPROVAL_EXAMPLES}\n"
+    "没有开pr就在固定工作树提交。写了开pr就在固定工作树开拉取请求。只有在新工作树开pr会新建工作树。"
 )
 _PRIVATE_HELP = (
     "私聊不会新开工单。新工单请在群里 @ 我，例如：新功能 连打判定，改进 判定音效，或 bug 谱面偏移。\n"
     "新功能按计划模式只读细化。改进沿用原来的功能需求细化。原来的功能等写法仍然有效，细化方式和改进相同。\n"
     "查看：查看 #12。列表会列出所有群的工单。\n"
     "补充必须带上工单号，例如 #12 补充复现步骤。没有工单号的私聊不会写入任何工单。\n"
-    "实现只能由所有者批准，并且要写成下面三种之一：\n"
-    "批准 #12\n"
-    "批准 #12，开pr\n"
-    "批准 #12，在新工作树开pr"
+    "实现只能由所有者发起，整句就是指令，例如：\n"
+    f"{_APPROVAL_EXAMPLES}\n"
+    "没有开pr就在固定工作树提交。写了开pr就在固定工作树开拉取请求。只有在新工作树开pr会新建工作树。"
 )
 _INVALID_EXAMPLE = {
     "new_feature": "新功能 连打判定",
@@ -415,7 +421,7 @@ class Bridge:
             message,
             f"已创建工单 #{ticket.id}（{label}：{ticket.topic}）。\n"
             f"{plan}"
-            f"补充请 @ 我并写上 #{ticket.id}。实现需要所有者发送：批准 #{ticket.id}",
+            f"补充请 @ 我并写上 #{ticket.id}。实现需要所有者发送：#{ticket.id} 实施，或 批准 #{ticket.id}",
         )
 
     def _append(self, message: GroupMessage, command: AppendCommand) -> list[Delivery]:
@@ -535,7 +541,7 @@ class Bridge:
             return self._say(
                 message,
                 "这是和机器人的单独对话，没有写入任何工单。\n"
-                "查看或补充请带上工单号，例如 #12。批准请用：批准 #12、批准 #12，开pr，或 批准 #12，在新工作树开pr。",
+                "查看或补充请带上工单号，例如 #12。实现请用：#12 实施、批准 #12、批准 #12，开pr，或 批准 #12，在新工作树开pr。",
             )
         return self._say(message, _HELP)
 
@@ -605,7 +611,10 @@ def _ignored(ticket_id: int) -> str:
 def _forms_hint(ticket_id: int) -> str:
     return (
         f"没有识别 #{ticket_id} 的实现方式，未开始实现，也没有新建工作树。\n"
-        "请用下面三种之一：\n"
+        "请用下面之一：\n"
+        f"#{ticket_id} 实施\n"
+        f"#{ticket_id} 实施，做完开pr\n"
+        f"实施 #{ticket_id}\n"
         f"批准 #{ticket_id}\n"
         f"批准 #{ticket_id}，开pr\n"
         f"批准 #{ticket_id}，在新工作树开pr"

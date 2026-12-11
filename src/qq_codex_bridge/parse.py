@@ -29,23 +29,15 @@ _TICKET_ID = re.compile(
     r"(?:工单\s*[#＃]\s*|ticket\s*[#＃]\s*|[#＃]|工单\s*|ticket\s+)(\d+)",
     re.IGNORECASE,
 )
-_TICKET_REF = r"(?:工单\s*[#＃]?\s*|ticket\s*[#＃]?\s*|[#＃])(\d+)"
-_APPROVE_WORKTREE_PR = re.compile(
-    rf"^(?:批准)\s*{_TICKET_REF}\s*[，,]\s*在新工作树开\s*pr\s*$",
-    re.IGNORECASE,
-)
-_APPROVE_PR = re.compile(
-    rf"^(?:批准)\s*{_TICKET_REF}\s*[，,]\s*开\s*pr\s*$",
-    re.IGNORECASE,
-)
-_APPROVE_FIXED = re.compile(
-    rf"^(?:批准|approve)\s*{_TICKET_REF}\s*$",
-    re.IGNORECASE,
-)
-_APPROVAL_ATTEMPT = re.compile(
-    r"^(?:批准|同意实现|通过实现|approve|approved)(?=\s|[#＃]|工单|ticket|$)",
-    re.IGNORECASE,
-)
+# The whole message has to reduce to one of these verbs plus one ticket id.
+# A longer note that only mentions the verb stays a supplement.
+_SUCCESS_VERBS = frozenset({"开始实施", "实施", "批准", "执行", "implement", "approve"})
+_ATTEMPT_VERBS = _SUCCESS_VERBS | frozenset({"approved", "同意实现", "通过实现"})
+_WORKTREE_PR = re.compile(r"在新工作树开\s*pr\b", re.IGNORECASE)
+_BARE_WORKTREE = re.compile(r"在新工作树")
+_DONE_PR = re.compile(r"做完开\s*pr\b", re.IGNORECASE)
+_OPEN_PR = re.compile(r"开\s*pr\b", re.IGNORECASE)
+_COMMAND_PUNCT = "，,。.!！?？、:：;；~～…·\"'“”‘’（）()[]【】"
 _VIEW = re.compile(
     r"^(?:查看|状态|view|status)\s*"
     r"(?:工单\s*[#＃]?\s*|ticket\s*[#＃]?\s*|[#＃])(\d+)\s*$",
@@ -119,7 +111,7 @@ Command = (
     CreateCommand
     | InvalidCreate
     | AppendCommand
-    |     ApproveCommand
+    | ApproveCommand
     | UnclearApproval
     | ViewCommand
     | ListCommand
@@ -131,23 +123,60 @@ Command = (
 
 
 def _approval_command(message: str) -> ApproveCommand | UnclearApproval | None:
-    """Match one exact approval form. Anything else that looks like approval stays unclear."""
+    """Match one implementation instruction.
 
-    worktree = _APPROVE_WORKTREE_PR.match(message)
-    if worktree:
-        return ApproveCommand(ticket_id=int(worktree.group(1)), mode="worktree_pr")
-    pull_request = _APPROVE_PR.match(message)
-    if pull_request:
-        return ApproveCommand(ticket_id=int(pull_request.group(1)), mode="pr")
-    fixed = _APPROVE_FIXED.match(message)
-    if fixed:
-        return ApproveCommand(ticket_id=int(fixed.group(1)), mode="fixed")
-    if not _APPROVAL_ATTEMPT.match(message):
-        return None
+    The verb may sit before or after the ticket id. ``开pr`` selects a pull
+    request in the fixed worktree. ``在新工作树开pr`` is the only form that
+    asks for a new worktree. A note that merely discusses those words is not
+    an instruction, and a near-miss does not guess a mode.
+    """
+
     ticket_ids = tuple(dict.fromkeys(int(value) for value in _TICKET_ID.findall(message)))
-    if len(ticket_ids) == 1:
+    if len(ticket_ids) != 1:
+        return None
+    body, mode = _implementation_body(message)
+    tokens = body.split()
+    if not tokens:
+        return None
+    head = tokens[0].casefold()
+    if head in _SUCCESS_VERBS and len(tokens) == 1 and mode != "unclear":
+        return ApproveCommand(ticket_id=ticket_ids[0], mode=mode)
+    # A sentence that only mentions the verb is a supplement. A message that
+    # starts as an instruction, or that names a worktree without 开pr, does not guess.
+    if _starts_with_attempt(message) or (mode == "unclear" and head in _ATTEMPT_VERBS):
         return UnclearApproval(ticket_id=ticket_ids[0])
     return None
+
+
+def _starts_with_attempt(message: str) -> bool:
+    folded = message.casefold()
+    for verb in sorted(_ATTEMPT_VERBS, key=len, reverse=True):
+        needle = verb.casefold()
+        if not folded.startswith(needle):
+            continue
+        rest = message[len(needle) :]
+        if rest[:1].isascii() and rest[:1].isalnum():
+            continue
+        return True
+    return False
+
+
+def _implementation_body(message: str) -> tuple[str, str]:
+    mode = "fixed"
+    text = message
+    if _WORKTREE_PR.search(text):
+        mode = "worktree_pr"
+        text = _WORKTREE_PR.sub(" ", text)
+    elif _BARE_WORKTREE.search(text):
+        mode = "unclear"
+    else:
+        if _DONE_PR.search(text) or _OPEN_PR.search(text):
+            mode = "pr"
+        text = _DONE_PR.sub(" ", text)
+        text = _OPEN_PR.sub(" ", text)
+    text = _TICKET_ID.sub(" ", text)
+    cleaned = [" " if char in _COMMAND_PUNCT else char for char in text]
+    return " ".join("".join(cleaned).split()), mode
 
 
 def parse_command(text: str) -> Command:

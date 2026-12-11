@@ -5,9 +5,9 @@ worktree, and only when that does not throw away uncommitted work or commits
 that are not already on a branch. A lock is held for the whole Codex run so
 another ticket cannot fetch or move that worktree while it is in use.
 
-Codex itself is not asked to create a worktree. ``codex exec`` creates a
-managed worktree under the Codex home only when ``--worktree`` is passed, or
-when the model calls its worktree tool. Refinement never passes that flag.
+Codex itself is not asked to create a worktree. The bridge starts ``codex app-server``
+and does not pass ``--worktree``. On builds that still honor it,
+``features.worktrees=false`` turns the tool off. Refinement never asks for a new worktree.
 """
 
 from __future__ import annotations

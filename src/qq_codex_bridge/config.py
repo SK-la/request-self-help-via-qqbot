@@ -55,10 +55,6 @@ class AppConfig:
     database_path: str
     feature_inline_max_chars: int
 
-    @property
-    def output_dir(self) -> str:
-        return str(Path(self.database_path).resolve().parent / "codex-out")
-
 
 def load_config(path: str | Path) -> AppConfig:
     raw_text = Path(path).read_text(encoding="utf-8")

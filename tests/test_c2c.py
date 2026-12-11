@@ -117,7 +117,7 @@ def test_owner_private_chat_uses_the_same_commands(tmp_path):
     assert modes[2] == ("pr", "c2c", OWNER)
     assert modes[3] == ("worktree_pr", "c2c", OWNER)
 
-    unclear = bridge.handle(c2c(OWNER, "批准 #1 开pr", mid="unclear"))
+    unclear = bridge.handle(c2c(OWNER, "approve #1 now", mid="unclear"))
     assert "没有识别" in unclear[0].text
     assert unclear[0].channel == "c2c"
     assert bridge.handle(c2c(OWNER, "whoami", mid="w")) == []
@@ -142,6 +142,7 @@ def test_non_owner_private_chat_is_ignored(tmp_path):
         "批准 #1，开pr",
         "批准 #1，在新工作树开pr",
         "批准 #1 开pr",
+        "#1 实施，做完开pr",
         "功能 新需求",
         "秘密细节",
     ]

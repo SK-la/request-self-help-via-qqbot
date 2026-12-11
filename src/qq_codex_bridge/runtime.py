@@ -132,7 +132,6 @@ async def serve(config: AppConfig) -> None:
     runner = CodexCliRunner(
         binary=config.codex_bin,
         repo_path=config.repo_path,
-        output_dir=config.output_dir,
         api_key_env=config.api_key_env,
         qq_secret_env=config.secret_env,
         timeout_seconds=config.codex_timeout_seconds,
