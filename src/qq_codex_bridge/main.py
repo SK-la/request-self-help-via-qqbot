@@ -6,9 +6,12 @@ import argparse
 import asyncio
 import logging
 import sys
+from pathlib import Path
 
-from qq_codex_bridge.config import ConfigError, check_runtime, load_config
+from qq_codex_bridge.config import AppConfig, ConfigError, check_runtime, load_config
 from qq_codex_bridge.runtime import serve
+from qq_codex_bridge.service import Bridge
+from qq_codex_bridge.store import Store
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -19,7 +22,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="validate the config and environment without connecting",
     )
+    parser.add_argument("--approve", type=int, metavar="TICKET", help="approve a ticket from this PC")
+    parser.add_argument("--pr", action="store_true", help="with --approve, open a pull request from the fixed worktree")
+    parser.add_argument(
+        "--new-worktree-pr",
+        action="store_true",
+        help="with --approve, create a ticket worktree and open a pull request",
+    )
     args = parser.parse_args(argv)
+    if args.pr and args.new_worktree_pr:
+        print("choose only one of --pr and --new-worktree-pr", file=sys.stderr)
+        return 2
+    if (args.pr or args.new_worktree_pr) and args.approve is None:
+        print("--pr and --new-worktree-pr require --approve TICKET", file=sys.stderr)
+        return 2
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -38,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print("config check passed")
         return 0
+    if args.approve is not None:
+        return _approve_on_pc(config, args.approve, _approval_mode(args))
     if problems:
         print("refusing to start:", file=sys.stderr)
         for problem in problems:
@@ -48,3 +66,31 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 0
     return 0
+
+
+def _approval_mode(args) -> str:
+    if args.new_worktree_pr:
+        return "worktree_pr"
+    if args.pr:
+        return "pr"
+    return "fixed"
+
+
+def _approve_on_pc(config: AppConfig, ticket_id: int, mode: str) -> int:
+    """Queue the same approval the owner can send from QQ. The running bridge performs it."""
+
+    if not config.repo_path or not Path(config.repo_path).is_dir():
+        print("codex.repo_path does not exist", file=sys.stderr)
+        return 1
+    store = Store(config.database_path)
+    try:
+        bridge = Bridge(
+            store,
+            owner_openid=config.owner_openid,
+            repo_url=config.repo_url,
+        )
+        text = bridge.approve_from_pc(ticket_id, mode)
+    finally:
+        store.close()
+    print(text)
+    return 0 if text.startswith("已批准") else 1

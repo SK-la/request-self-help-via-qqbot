@@ -7,6 +7,7 @@ argument list and it cannot select workspace-write.
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass
 
 from qq_codex_bridge.models import CodexRequest, Delivery, GroupMessage, Job
@@ -19,6 +20,7 @@ from qq_codex_bridge.parse import (
     HelpCommand,
     InvalidCreate,
     ListCommand,
+    UnclearApproval,
     ViewCommand,
     WhoamiCommand,
     parse_command,
@@ -26,14 +28,23 @@ from qq_codex_bridge.parse import (
 from qq_codex_bridge.policy import can_append, can_approve, can_view, is_owner
 from qq_codex_bridge.prompts import implement_prompt, refine_prompt
 from qq_codex_bridge.replies import FileReply, chunk_bug_text, format_codex_reply
-from qq_codex_bridge.store import Store
+from qq_codex_bridge.store import Store, utc_now
+from qq_codex_bridge.worktree import WorkspaceBlocked, WorkspaceBusy, WorkspaceFailed
 
 _HELP = (
     "新开工单请写明类型和标题，例如：功能 连打判定，或 bug 谱面偏移。\n"
     "补充时必须带上工单号，例如 #12 补充复现步骤。没有工单号的群消息不会进入任何工单。\n"
     "同一个人可以有多张工单，只能用工单号区分。\n"
-    "实现只能由所有者批准，发送：批准 #12"
+    "实现只能由所有者批准，并且要写成下面三种之一：\n"
+    "批准 #12\n"
+    "批准 #12，开pr\n"
+    "批准 #12，在新工作树开pr"
 )
+_APPROVED = {
+    "fixed": "已批准 #{ticket_id}。将在固定工作树里实现并提交，不新建工作树，也不开拉取请求。",
+    "pr": "已批准 #{ticket_id}。将在固定工作树里新建分支，实现并提交后开拉取请求，不新建工作树。",
+    "worktree_pr": "已批准 #{ticket_id}。将为这张工单新建工作树，在新分支上实现并提交，然后开拉取请求。",
+}
 _MAX_ATTEMPTS = 3
 
 
@@ -65,12 +76,14 @@ class Bridge:
         repo_url: str,
         feature_inline_max_chars: int = 500,
         allowed_groups: tuple[str, ...] = (),
+        workspace=None,
     ):
         self.store = store
         self.owner_openid = owner_openid.strip()
         self.repo_url = repo_url
         self.feature_inline_max_chars = feature_inline_max_chars
         self.allowed_groups = allowed_groups
+        self.workspace = workspace
 
     def recover(self) -> int:
         return self.store.requeue_running_jobs()
@@ -95,6 +108,8 @@ class Bridge:
             return self._append(message, command)
         if isinstance(command, ApproveCommand):
             return self._approve(message, command)
+        if isinstance(command, UnclearApproval):
+            return self._unclear(message, command)
         if isinstance(command, ViewCommand):
             return self._view(message, command)
         if isinstance(command, ListCommand):
@@ -119,9 +134,47 @@ class Bridge:
         job = self.store.claim_next_job()
         if job is None:
             return Step([], 0.8)
+        checkout = None
         try:
-            request = self._request_for(job)
+            checkout = self._open_checkout(job)
+            if checkout is not None and job.kind == "implement":
+                self.store.remember_checkout(
+                    job.id,
+                    branch_name=checkout.branch_name,
+                    worktree_path=checkout.worktree_path,
+                    base_sha=checkout.base_sha,
+                )
+            request = self._request_for(job, cwd=None if checkout is None else checkout.cwd)
             result = runner.run(request)
+            if checkout is not None and job.kind == "implement":
+                ticket = self.store.get_ticket(job.ticket_id)
+                if ticket is None:
+                    raise CodexFailed(f"ticket #{job.ticket_id} disappeared")
+                published = self.workspace.publish(
+                    checkout,
+                    ticket_id=ticket.id,
+                    topic=ticket.topic,
+                    summary=getattr(result, "final_message", ""),
+                )
+                final_message = _with_note(getattr(result, "final_message", ""), published.note)
+            else:
+                final_message = getattr(result, "final_message", "")
+        except (WorkspaceBusy, WorkspaceBlocked) as exc:
+            previous = job.last_error
+            self.store.retry_job(
+                job.id,
+                str(exc),
+                burn_attempt=False,
+                restore_status="approved" if job.kind == "implement" else None,
+            )
+            if previous == str(exc):
+                return Step([], 15)
+            return Step(
+                [self._delivery(job.group_openid, job.source_msg_id, job.received_at, f"#{job.ticket_id} {exc}", job.ticket_id)],
+                15,
+            )
+        except WorkspaceFailed as exc:
+            return self._fail_or_retry(job, str(exc))
         except CodexUnavailable as exc:
             self.store.retry_job(job.id, str(exc), burn_attempt=False)
             return Step([], 15)
@@ -129,9 +182,11 @@ class Bridge:
             return self._fail_or_retry(job, str(exc))
         except Exception as exc:
             return self._fail_or_retry(job, f"unexpected:{type(exc).__name__}")
+        finally:
+            if checkout is not None:
+                checkout.close()
 
         session_id = getattr(result, "session_id", None) or None
-        final_message = getattr(result, "final_message", "")
         if request.session_id is None and not session_id:
             return self._fail_or_retry(job, "codex did not return a session id")
         kept_session = session_id or request.session_id
@@ -194,7 +249,34 @@ class Bridge:
             0,
         )
 
-    def _request_for(self, job: Job) -> CodexRequest:
+    def _open_checkout(self, job: Job):
+        if self.workspace is None:
+            return None
+        if job.kind == "implement":
+            return self.workspace.open_implement(
+                ticket_id=job.ticket_id,
+                job_id=job.id,
+                mode=job.approval_mode or "fixed",
+                branch_name=job.branch_name,
+                worktree_path=job.worktree_path,
+                base_sha=job.base_sha,
+            )
+        return self.workspace.open_refine()
+
+    def approve_from_pc(self, ticket_id: int, mode: str) -> str:
+        ticket = self.store.get_ticket(ticket_id)
+        group_openid = ticket.group_openid if ticket is not None else ""
+        return self._approval_result(
+            ticket_id=ticket_id,
+            mode=mode,
+            sender_openid=self.owner_openid,
+            group_openid=group_openid,
+            source_msg_id=f"pc:{ticket_id}:{mode}:{uuid.uuid4().hex}",
+            received_at=utc_now(),
+            trusted_pc=True,
+        )
+
+    def _request_for(self, job: Job, cwd: str | None) -> CodexRequest:
         ticket = self.store.get_ticket(job.ticket_id)
         if ticket is None:
             raise CodexFailed(f"ticket #{job.ticket_id} disappeared")
@@ -205,7 +287,12 @@ class Bridge:
                 ticket_id=ticket.id,
                 mode="workspace-write",
                 session_id=ticket.codex_session_id,
-                prompt=implement_prompt(ticket, repo_url=self.repo_url),
+                prompt=implement_prompt(
+                    ticket,
+                    repo_url=self.repo_url,
+                    mode=job.approval_mode or "fixed",
+                ),
+                cwd=cwd,
             )
         note = self.store.get_note(job.note_id) if job.note_id is not None else None
         if note is None:
@@ -220,6 +307,7 @@ class Bridge:
                 repo_url=self.repo_url,
                 from_owner=is_owner(note.sender_openid, self.owner_openid),
             ),
+            cwd=cwd,
         )
 
     def _fail_or_retry(self, job: Job, error: str) -> Step:
@@ -276,31 +364,59 @@ class Bridge:
         return [self._say(message, f"已把这条说明记入 #{ticket.id}，正在只读细化。")]
 
     def _approve(self, message: GroupMessage, command: ApproveCommand) -> list[Delivery]:
+        text = self._approval_result(
+            ticket_id=command.ticket_id,
+            mode=command.mode,
+            sender_openid=message.sender_openid,
+            group_openid=message.group_openid,
+            source_msg_id=message.message_id,
+            received_at=message.received_at,
+            trusted_pc=False,
+        )
+        return [self._say(message, text)]
+
+    def _unclear(self, message: GroupMessage, command: UnclearApproval) -> list[Delivery]:
         if not can_approve(message.sender_openid, self.owner_openid):
-            return [self._say(message, f"已忽略对 #{command.ticket_id} 的批准。只有所有者的 QQ 身份可以批准实现。")]
+            return [self._say(message, _ignored(command.ticket_id))]
         ticket = self.store.get_ticket(command.ticket_id)
         if ticket is None or ticket.group_openid != message.group_openid:
             return [self._say(message, f"没有找到工单 #{command.ticket_id}。")]
+        return [self._say(message, _forms_hint(command.ticket_id))]
+
+    def _approval_result(
+        self,
+        *,
+        ticket_id: int,
+        mode: str,
+        sender_openid: str,
+        group_openid: str,
+        source_msg_id: str,
+        received_at,
+        trusted_pc: bool,
+    ) -> str:
+        if mode not in _APPROVED:
+            return _forms_hint(ticket_id)
+        if not trusted_pc and not can_approve(sender_openid, self.owner_openid):
+            return _ignored(ticket_id)
+        ticket = self.store.get_ticket(ticket_id)
+        if ticket is None or (not trusted_pc and ticket.group_openid != group_openid):
+            return f"没有找到工单 #{ticket_id}。"
         if ticket.status in {"approved", "implementing"}:
-            return [self._say(message, f"工单 #{ticket.id} 已经在实现队列里。")]
+            return f"工单 #{ticket.id} 已经在实现队列里。"
         if ticket.status == "implemented":
-            return [self._say(message, f"工单 #{ticket.id} 已经实现。若要继续改，请先补充说明，补充后需要重新批准。")]
+            return f"工单 #{ticket.id} 已经实现。若要继续改，请先补充说明，补充后需要重新批准。"
         if ticket.status != "refining":
-            return [self._say(message, f"工单 #{ticket.id} 当前状态是 {ticket.status}，还不能批准实现。")]
+            return f"工单 #{ticket.id} 当前状态是 {ticket.status}，还不能批准实现。"
         if not ticket.codex_session_id:
-            return [self._say(message, f"工单 #{ticket.id} 还没有完成只读细化，暂时不能实现。")]
+            return f"工单 #{ticket.id} 还没有完成只读细化，暂时不能实现。"
         self.store.enqueue_implement(
             ticket_id=ticket.id,
-            source_msg_id=message.message_id,
-            group_openid=message.group_openid,
-            received_at=message.received_at,
+            source_msg_id=source_msg_id,
+            group_openid=ticket.group_openid,
+            received_at=received_at,
+            approval_mode=mode,
         )
-        return [
-            self._say(
-                message,
-                f"已批准 #{ticket.id}。接下来会沿用这张工单自己的 Codex 会话，并允许写入工作区。",
-            )
-        ]
+        return _APPROVED[mode].format(ticket_id=ticket.id)
 
     def _view(self, message: GroupMessage, command: ViewCommand) -> list[Delivery]:
         ticket = self.store.get_ticket(command.ticket_id)
@@ -334,7 +450,7 @@ class Bridge:
             return self._say(
                 message,
                 "这是和机器人的单独对话，没有写入任何工单。\n"
-                "查看或补充请带上工单号，例如 #12。批准实现请发送：批准 #12",
+                "查看或补充请带上工单号，例如 #12。批准请用：批准 #12、批准 #12，开pr，或 批准 #12，在新工作树开pr。",
             )
         return self._say(message, _HELP)
 
@@ -365,4 +481,29 @@ class Bridge:
 
 
 def _addresses_ticket(command: object) -> bool:
-    return isinstance(command, (AppendCommand, ApproveCommand, ViewCommand, AmbiguousCommand))
+    return isinstance(command, (AppendCommand, ApproveCommand, UnclearApproval, ViewCommand, AmbiguousCommand))
+
+
+def _ignored(ticket_id: int) -> str:
+    return f"已忽略对 #{ticket_id} 的批准。只有所有者的 QQ 身份可以批准实现。"
+
+
+def _forms_hint(ticket_id: int) -> str:
+    return (
+        f"没有识别 #{ticket_id} 的实现方式，未开始实现，也没有新建工作树。\n"
+        "请用下面三种之一：\n"
+        f"批准 #{ticket_id}\n"
+        f"批准 #{ticket_id}，开pr\n"
+        f"批准 #{ticket_id}，在新工作树开pr"
+    )
+
+
+def _with_note(message: str, note: str) -> str:
+    body = (message or "").strip()
+    if not note:
+        return body
+    if not body:
+        return note
+    return f"{body}\n\n{note}"
+
+

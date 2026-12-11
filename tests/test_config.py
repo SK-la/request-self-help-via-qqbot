@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,11 @@ def test_example_is_a_reusable_template_without_secrets():
     assert config.api_key_env == "CODEX_API_KEY"
     assert config.repo_url == "https://github.com/SK-la/Ez2Lazer"
     assert config.repo_path == r"C:\src\Ez2Lazer"
+    assert config.git_remote == "origin"
+    assert config.git_branch == "master"
+    assert config.fixed_worktree_path == r"C:\src\Ez2Lazer-bridge"
+    assert config.ticket_worktree_parent == r"C:\src\qq-codex-bridge-tickets"
+    assert config.gh_bin == "gh"
     assert "app_secret" not in text
     assert "clientSecret" not in text
     for source in (ROOT / "src").rglob("*.py"):
@@ -42,6 +48,7 @@ def test_check_runtime_does_not_echo_secrets(tmp_path, monkeypatch):
 
     repo = tmp_path / "game"
     repo.mkdir()
+    subprocess.run(["git", "init", "-b", "master", str(repo)], check=True, capture_output=True)
     custom = {
         "qq": {
             "app_id": "123456",
@@ -60,6 +67,10 @@ def test_check_runtime_does_not_echo_secrets(tmp_path, monkeypatch):
     loaded = load_config(path)
     assert check_runtime(loaded) == []
     assert loaded.group_openids == ("group-from-whoami",)
+    assert loaded.git_remote == "origin"
+    assert loaded.git_branch == "master"
+    assert loaded.fixed_worktree_path == str(repo.parent / f"{repo.name}-bridge")
+    assert loaded.gh_bin == "gh"
     prompt = refine_prompt(
         Ticket(1, "feature", "topic", "alice", "group", "refining", None, 1),
         "hello",
@@ -85,3 +96,22 @@ def test_config_rejects_inline_secrets_and_a_missing_repo(tmp_path):
     path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(ConfigError):
         load_config(path)
+
+    raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    raw["codex"]["git_remote"] = "-origin"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+    repo = tmp_path / "nested"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "master", str(repo)], check=True, capture_output=True)
+    raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    raw["qq"]["app_id"] = "123456"
+    raw["qq"]["owner_openid"] = "openid-from-whoami"
+    raw["codex"]["repo_path"] = str(repo)
+    raw["codex"]["repo_url"] = "https://github.com/example/other-game"
+    raw["codex"]["fixed_worktree_path"] = str(repo / "inside")
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    problems = check_runtime(load_config(path))
+    assert any("fixed_worktree_path must be outside" in item for item in problems)

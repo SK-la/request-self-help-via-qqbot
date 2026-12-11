@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_GIT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _FORBIDDEN = {
     "app_secret",
     "client_secret",
@@ -40,6 +42,11 @@ class AppConfig:
     codex_bin: str
     repo_path: str
     repo_url: str
+    git_remote: str
+    git_branch: str
+    fixed_worktree_path: str
+    ticket_worktree_parent: str
+    gh_bin: str
     api_key_env: str
     model: str
     provider_name: str
@@ -68,6 +75,13 @@ def load_config(path: str | Path) -> AppConfig:
     limits = _section(raw, "limits")
     secret_env = _env_name(_text(qq, "secret_env", "QQ_BOT_SECRET"), "qq.secret_env")
     api_key_env = _env_name(_text(codex, "api_key_env", "CODEX_API_KEY"), "codex.api_key_env")
+    repo_path = _text(codex, "repo_path", "")
+    git_remote = _git_name(_text(codex, "git_remote", "origin"), "codex.git_remote")
+    git_branch = _git_name(_text(codex, "git_branch", "master"), "codex.git_branch")
+    fixed_worktree_path = _path_text(codex, "fixed_worktree_path", "") or _default_fixed_worktree(repo_path)
+    ticket_worktree_parent = _path_text(codex, "ticket_worktree_parent", "") or _default_ticket_parent(
+        fixed_worktree_path
+    )
     base_url = _text(codex, "provider_base_url", "")
     if base_url and not base_url.startswith("https://"):
         raise ConfigError("codex.provider_base_url must start with https://")
@@ -85,8 +99,13 @@ def load_config(path: str | Path) -> AppConfig:
         passive_reply_limit=_positive(qq, "passive_reply_limit", 5),
         passive_reply_window_seconds=_positive(qq, "passive_reply_window_seconds", 3600),
         codex_bin=_text(codex, "bin", "codex"),
-        repo_path=_text(codex, "repo_path", ""),
+        repo_path=repo_path,
         repo_url=_repo_url(codex),
+        git_remote=git_remote,
+        git_branch=git_branch,
+        fixed_worktree_path=fixed_worktree_path,
+        ticket_worktree_parent=ticket_worktree_parent,
+        gh_bin=_path_text(codex, "gh_bin", "") or "gh",
         api_key_env=api_key_env,
         model=_text(codex, "model", ""),
         provider_name=_text(codex, "provider_name", ""),
@@ -111,6 +130,12 @@ def check_runtime(config: AppConfig) -> list[str]:
         problems.append(f"{config.api_key_env} is not set")
     if not config.repo_path or not Path(config.repo_path).is_dir():
         problems.append("codex.repo_path does not exist")
+    elif not _is_git_checkout(config.repo_path):
+        problems.append("codex.repo_path is not a git checkout")
+    if _is_within(config.repo_path, config.fixed_worktree_path):
+        problems.append("codex.fixed_worktree_path must be outside codex.repo_path")
+    if _is_within(config.repo_path, config.ticket_worktree_parent):
+        problems.append("codex.ticket_worktree_parent must be outside codex.repo_path")
     if config.provider_base_url and not config.provider_name:
         problems.append("codex.provider_name is required when provider_base_url is set")
     return problems
@@ -149,6 +174,54 @@ def _env_name(value: str, field: str) -> str:
     if not _ENV_NAME.fullmatch(value):
         raise ConfigError(f"{field} must be an environment variable name")
     return value
+
+
+def _git_name(value: str, field: str) -> str:
+    if not _GIT_NAME.fullmatch(value) or ".." in value or value.endswith(".lock") or "@{" in value:
+        raise ConfigError(f"{field} must be a git remote or branch name")
+    return value
+
+
+def _path_text(section: dict, key: str, default: str) -> str:
+    value = _text(section, key, default)
+    if "\n" in value or "\r" in value:
+        raise ConfigError(f"{key} cannot contain newlines")
+    return value
+
+
+def _default_fixed_worktree(repo_path: str) -> str:
+    if not repo_path:
+        return ""
+    repo = Path(repo_path).expanduser()
+    return str(repo.parent / f"{repo.name}-bridge")
+
+
+def _default_ticket_parent(fixed_worktree_path: str) -> str:
+    if not fixed_worktree_path:
+        return ""
+    return str(Path(fixed_worktree_path).expanduser().parent / "qq-codex-bridge-tickets")
+
+
+def _is_within(parent: str, child: str) -> bool:
+    if not parent or not child:
+        return False
+    try:
+        parent_path = Path(parent).expanduser().resolve()
+        child_path = Path(child).expanduser().resolve()
+        child_path.relative_to(parent_path)
+    except (OSError, ValueError):
+        return False
+    return child_path != parent_path
+
+
+def _is_git_checkout(path: str) -> bool:
+    completed = subprocess.run(
+        ["git", "-C", path, "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return completed.returncode == 0 and completed.stdout.strip() == "true"
 
 
 def _repo_url(section: dict) -> str:

@@ -45,6 +45,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     received_at TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
+    approval_mode TEXT NOT NULL DEFAULT '',
+    branch_name TEXT NOT NULL DEFAULT '',
+    worktree_path TEXT NOT NULL DEFAULT '',
+    base_sha TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (ticket_id) REFERENCES tickets(id)
@@ -95,6 +99,7 @@ class Store:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
+        self._migrate()
         self._conn.commit()
 
     def close(self) -> None:
@@ -221,6 +226,7 @@ class Store:
         source_msg_id: str,
         group_openid: str,
         received_at: datetime,
+        approval_mode: str,
     ) -> Job:
         with self._lock:
             now = _iso(utc_now())
@@ -235,9 +241,29 @@ class Store:
                 source_msg_id=source_msg_id,
                 group_openid=group_openid,
                 received_at=_iso(received_at),
+                approval_mode=approval_mode,
             )
             self._conn.commit()
             return job
+
+    def remember_checkout(
+        self,
+        job_id: int,
+        *,
+        branch_name: str,
+        worktree_path: str,
+        base_sha: str,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET branch_name = ?, worktree_path = ?, base_sha = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (branch_name, worktree_path, base_sha, _iso(utc_now()), job_id),
+            )
+            self._conn.commit()
 
     def get_ticket(self, ticket_id: int) -> Ticket | None:
         with self._lock:
@@ -368,7 +394,14 @@ class Store:
                 )
             self._conn.commit()
 
-    def retry_job(self, job_id: int, error: str, *, burn_attempt: bool) -> int:
+    def retry_job(
+        self,
+        job_id: int,
+        error: str,
+        *,
+        burn_attempt: bool,
+        restore_status: str | None = None,
+    ) -> int:
         with self._lock:
             now = _iso(utc_now())
             if burn_attempt:
@@ -389,6 +422,13 @@ class Store:
                     """,
                     (error, now, job_id),
                 )
+            if restore_status:
+                job = self._conn.execute("SELECT ticket_id FROM jobs WHERE id = ?", (job_id,)).fetchone()
+                if job is not None:
+                    self._conn.execute(
+                        "UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?",
+                        (restore_status, now, job["ticket_id"]),
+                    )
             self._conn.commit()
             row = self._conn.execute("SELECT attempts FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return int(row["attempts"])
@@ -488,16 +528,18 @@ class Store:
         source_msg_id: str,
         group_openid: str,
         received_at: str,
+        approval_mode: str = "",
     ) -> Job:
         now = _iso(utc_now())
         cursor = self._conn.execute(
             """
             INSERT INTO jobs(
                 ticket_id, kind, status, note_id, source_msg_id, group_openid,
-                received_at, attempts, last_error, created_at, updated_at
-            ) VALUES (?, ?, 'pending', ?, ?, ?, ?, 0, '', ?, ?)
+                received_at, attempts, last_error, approval_mode, branch_name,
+                worktree_path, base_sha, created_at, updated_at
+            ) VALUES (?, ?, 'pending', ?, ?, ?, ?, 0, '', ?, '', '', '', ?, ?)
             """,
-            (ticket_id, kind, note_id, source_msg_id, group_openid, received_at, now, now),
+            (ticket_id, kind, note_id, source_msg_id, group_openid, received_at, approval_mode, now, now),
         )
         row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (cursor.lastrowid,)).fetchone()
         return self._job_from_row(row)
@@ -536,4 +578,19 @@ class Store:
             received_at=_parse_iso(row["received_at"]),
             attempts=row["attempts"],
             last_error=row["last_error"],
+            approval_mode=row["approval_mode"] if "approval_mode" in row.keys() else "",
+            branch_name=row["branch_name"] if "branch_name" in row.keys() else "",
+            worktree_path=row["worktree_path"] if "worktree_path" in row.keys() else "",
+            base_sha=row["base_sha"] if "base_sha" in row.keys() else "",
         )
+
+    def _migrate(self) -> None:
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(jobs)")}
+        for name, ddl in (
+            ("approval_mode", "TEXT NOT NULL DEFAULT ''"),
+            ("branch_name", "TEXT NOT NULL DEFAULT ''"),
+            ("worktree_path", "TEXT NOT NULL DEFAULT ''"),
+            ("base_sha", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if name not in columns:
+                self._conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
