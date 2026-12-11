@@ -79,6 +79,39 @@ def test_group_events_use_the_sender_openid_and_ignore_other_chats():
     assert group_message_from_dispatch("C2C_MESSAGE_CREATE", {"id": "m4"}, T0) is None
 
 
+def test_c2c_event_uses_author_user_openid():
+    message = group_message_from_dispatch(
+        "C2C_MESSAGE_CREATE",
+        {
+            "id": "c1",
+            "content": "whoami",
+            "timestamp": "2026-12-11T12:00:00+08:00",
+            "author": {"id": "other-id", "user_openid": "user-open", "bot": False},
+        },
+        T0,
+    )
+    assert message is not None
+    assert message.channel == "c2c"
+    assert message.sender_openid == "user-open"
+    assert message.group_openid == ""
+    assert message.mentioned is True
+    assert message.text == "whoami"
+
+    assert group_message_from_dispatch(
+        "C2C_MESSAGE_CREATE",
+        {"id": "c2", "content": "hi", "author": {"user_openid": "bot-user", "bot": True}},
+        T0,
+    ) is None
+    fallback = group_message_from_dispatch(
+        "C2C_MESSAGE_CREATE",
+        {"id": "c3", "content": "hi", "author": {"id": "only-id"}},
+        T0,
+    )
+    assert fallback is not None
+    assert fallback.sender_openid == "only-id"
+    assert fallback.channel == "c2c"
+
+
 def test_outbound_payloads_keep_files_and_passive_ids_separate():
     passive = build_group_text("#1 收到", "msg-1", 2)
     assert passive["msg_type"] == 0

@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     note_id INTEGER,
     source_msg_id TEXT NOT NULL,
     group_openid TEXT NOT NULL,
+    reply_channel TEXT NOT NULL DEFAULT 'group',
     received_at TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
@@ -183,6 +184,7 @@ class Store:
                 source_msg_id=source_msg_id,
                 group_openid=group_openid,
                 received_at=received,
+                reply_channel="group",
             )
             self._conn.commit()
             ticket = self._ticket_by_id_locked(ticket_id)
@@ -198,6 +200,7 @@ class Store:
         source_msg_id: str,
         group_openid: str,
         received_at: datetime,
+        reply_channel: str = "group",
     ) -> Job:
         with self._lock:
             now = _iso(utc_now())
@@ -223,6 +226,7 @@ class Store:
                 source_msg_id=source_msg_id,
                 group_openid=group_openid,
                 received_at=_iso(received_at),
+                reply_channel=reply_channel,
             )
             self._conn.commit()
             return job
@@ -235,6 +239,7 @@ class Store:
         group_openid: str,
         received_at: datetime,
         approval_mode: str,
+        reply_channel: str = "group",
     ) -> Job:
         with self._lock:
             now = _iso(utc_now())
@@ -250,6 +255,7 @@ class Store:
                 group_openid=group_openid,
                 received_at=_iso(received_at),
                 approval_mode=approval_mode,
+                reply_channel=reply_channel,
             )
             self._conn.commit()
             return job
@@ -297,6 +303,11 @@ class Store:
                     """,
                     (group_openid, submitter_openid),
                 ).fetchall()
+            return [self._ticket_from_row(row) for row in rows]
+
+    def list_tickets_any_group(self) -> list[Ticket]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM tickets ORDER BY id ASC").fetchall()
             return [self._ticket_from_row(row) for row in rows]
 
     def note_bodies(self, ticket_id: int) -> list[str]:
@@ -537,17 +548,30 @@ class Store:
         group_openid: str,
         received_at: str,
         approval_mode: str = "",
+        reply_channel: str = "group",
     ) -> Job:
         now = _iso(utc_now())
+        channel = reply_channel if reply_channel in {"group", "c2c"} else "group"
         cursor = self._conn.execute(
             """
             INSERT INTO jobs(
                 ticket_id, kind, status, note_id, source_msg_id, group_openid,
-                received_at, attempts, last_error, approval_mode, branch_name,
-                worktree_path, base_sha, created_at, updated_at
-            ) VALUES (?, ?, 'pending', ?, ?, ?, ?, 0, '', ?, '', '', '', ?, ?)
+                reply_channel, received_at, attempts, last_error, approval_mode,
+                branch_name, worktree_path, base_sha, created_at, updated_at
+            ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, 0, '', ?, '', '', '', ?, ?)
             """,
-            (ticket_id, kind, note_id, source_msg_id, group_openid, received_at, approval_mode, now, now),
+            (
+                ticket_id,
+                kind,
+                note_id,
+                source_msg_id,
+                group_openid,
+                channel,
+                received_at,
+                approval_mode,
+                now,
+                now,
+            ),
         )
         row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (cursor.lastrowid,)).fetchone()
         return self._job_from_row(row)
@@ -590,6 +614,7 @@ class Store:
             branch_name=_text_column(row, "branch_name"),
             worktree_path=_text_column(row, "worktree_path"),
             base_sha=_text_column(row, "base_sha"),
+            reply_channel=_text_column(row, "reply_channel") or "group",
         )
 
     def _migrate(self) -> None:
@@ -599,6 +624,7 @@ class Store:
             ("branch_name", "TEXT NOT NULL DEFAULT ''"),
             ("worktree_path", "TEXT NOT NULL DEFAULT ''"),
             ("base_sha", "TEXT NOT NULL DEFAULT ''"),
+            ("reply_channel", "TEXT NOT NULL DEFAULT 'group'"),
         ):
             if name not in columns:
                 self._conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")

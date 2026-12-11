@@ -10,8 +10,9 @@ from qq_codex_bridge.codex_cli import CodexCliRunner
 from qq_codex_bridge.config import AppConfig
 from qq_codex_bridge.locking import InstanceLock
 from qq_codex_bridge.outbound import plan_sends
-from qq_codex_bridge.qq_api import QQApi
+from qq_codex_bridge.qq_api import C2C_BINARY_UPLOAD_LIMIT, QQApi
 from qq_codex_bridge.qq_gateway import run_gateway
+from qq_codex_bridge.replies import markdown_as_text_parts
 from qq_codex_bridge.service import Bridge
 from qq_codex_bridge.store import Store, utc_now
 from qq_codex_bridge.worktree import GitWorkspace
@@ -37,6 +38,9 @@ class GroupSender:
             self._send_one(item)
 
     def _send_one(self, item) -> None:
+        if item.channel == "c2c":
+            self._send_c2c(item)
+            return
         last_error = "send failed"
         for _attempt in range(3):
             try:
@@ -54,6 +58,44 @@ class GroupSender:
             except Exception as exc:
                 last_error = type(exc).__name__
         log.error("group send failed (%s)", last_error)
+
+    def _send_c2c(self, item) -> None:
+        if item.file_bytes is not None:
+            self._send_c2c_file(item)
+            return
+        if item.text:
+            self._send_c2c_text(item.group_openid, item.text, item.msg_id, item.msg_seq)
+
+    def _send_c2c_file(self, item) -> None:
+        if len(item.file_bytes) <= C2C_BINARY_UPLOAD_LIMIT:
+            try:
+                self.api.send_c2c_file(
+                    item.group_openid,
+                    item.file_name or "ticket.md",
+                    item.file_bytes,
+                    item.msg_id,
+                    item.msg_seq,
+                )
+                return
+            except Exception as exc:
+                log.warning("c2c file send failed (%s); sending the markdown as text", type(exc).__name__)
+        else:
+            log.warning("c2c markdown exceeds the binary upload limit; sending text")
+        markdown = item.file_bytes.decode("utf-8", errors="replace")
+        parts = markdown_as_text_parts(markdown, item.ticket_id or 0)
+        for offset, part in enumerate(parts):
+            seq = None if item.msg_seq is None else item.msg_seq + offset
+            self._send_c2c_text(item.group_openid, part, item.msg_id, seq)
+
+    def _send_c2c_text(self, user_openid: str, text: str, msg_id: str | None, msg_seq: int | None) -> None:
+        last_error = "send failed"
+        for _attempt in range(3):
+            try:
+                self.api.send_c2c_text(user_openid, text, msg_id, msg_seq)
+                return
+            except Exception as exc:
+                last_error = type(exc).__name__
+        log.error("c2c send failed (%s)", last_error)
 
 
 async def serve(config: AppConfig) -> None:

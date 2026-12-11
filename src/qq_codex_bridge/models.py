@@ -16,7 +16,11 @@ ApprovalMode = Literal["fixed", "pr", "worktree_pr"]
 
 @dataclass(frozen=True)
 class GroupMessage:
-    """One group event the gateway has already normalized."""
+    """One group or private-chat event the gateway has already normalized.
+
+    `channel` is `group` or `c2c`. A private chat has an empty `group_openid`;
+    the person to answer is `sender_openid`.
+    """
 
     message_id: str
     group_openid: str
@@ -24,6 +28,7 @@ class GroupMessage:
     text: str
     mentioned: bool
     received_at: datetime
+    channel: str = "group"
 
 
 @dataclass(frozen=True)
@@ -62,11 +67,17 @@ class Job:
     branch_name: str = ""
     worktree_path: str = ""
     base_sha: str = ""
+    reply_channel: str = "group"
 
 
 @dataclass(frozen=True)
 class Delivery:
-    """A group reply. File fields are set together when the body must be a Markdown file."""
+    """A reply in a group or a private chat.
+
+    `group_openid` is the group for a group reply and the user's openid for a
+    private-chat reply. `channel` selects which QQ API receives it. File fields
+    are set together when the body must be a Markdown file.
+    """
 
     group_openid: str
     source_msg_id: str
@@ -75,6 +86,7 @@ class Delivery:
     file_name: str | None = None
     file_markdown: str | None = None
     ticket_id: int | None = None
+    channel: str = "group"
 
 
 @dataclass(frozen=True)

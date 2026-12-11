@@ -50,6 +50,14 @@ def format_codex_reply(
     return FileReply(caption=caption, filename=filename, markdown=markdown, ticket_id=ticket_id)
 
 
+def markdown_as_text_parts(markdown: str, ticket_id: int) -> list[str]:
+    """Text parts for a Markdown body when a private chat cannot take the file."""
+
+    body = (markdown or "").strip() or "（没有正文。）"
+    headed = body if body.startswith(f"#{ticket_id}\n") else f"#{ticket_id}\n{body}"
+    return chunk_bug_text(headed, ticket_id)
+
+
 def chunk_bug_text(text: str, ticket_id: int, *, chunk_chars: int = BUG_TEXT_CHUNK_CHARS) -> list[str]:
     """Split a bug conclusion into text parts. Never produces a file."""
 

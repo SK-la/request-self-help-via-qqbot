@@ -1,6 +1,6 @@
 # QQ Codex Bridge
 
-A Windows bot that collects feature requests and bug reports from a QQ group and forwards each one to the [Codex CLI](https://github.com/openai/codex) on that PC.
+A Windows bot that collects feature requests and bug reports from a QQ group and forwards each one to the [Codex CLI](https://github.com/openai/codex) on that PC. The configured owner can also run the owner commands in a private chat with the bot.
 
 Anyone can run it. The QQ bot credentials, the owner's QQ identity, the groups, the Codex API key, and the target repository all come from configuration. Nothing in the program is pinned to one person's machine.
 
@@ -12,7 +12,7 @@ Anyone can run it. The QQ bot credentials, the owner's QQ identity, the groups, 
 | --- | --- | --- |
 | Bot app id | `qq.app_id` in `config.json` | App id from the QQ bot console |
 | Bot secret | environment variable named by `qq.secret_env` (default `QQ_BOT_SECRET`) | Client secret. Never put it in the JSON file |
-| Owner | `qq.owner_openid` | Your own user openid, from the bot's `whoami` reply |
+| Owner | `qq.owner_openid` | Your own user openid, from a private-chat `whoami` |
 | Groups | `qq.group_openids` | Empty accepts every group the bot is in. Or list your own group openids |
 | Codex key | environment variable named by `codex.api_key_env` (default `CODEX_API_KEY`) | Third-party API key already used by Codex. The bot only checks that the variable is set |
 | Codex repo | `codex.repo_path` and `codex.repo_url` | A local clone and its URL. The example path `C:\src\Ez2Lazer` is a sample, not a required location |
@@ -22,7 +22,7 @@ Anyone can run it. The QQ bot credentials, the owner's QQ identity, the groups, 
 | Pull requests | `codex.gh_bin` | The `gh` command used to open a pull request. Default `gh` |
 | Provider | `codex.provider_name` and `codex.provider_base_url` | Leave blank to use the Codex config already on the PC. If set, the base URL must be `https://` and the bot forces the Responses API |
 
-Copy `config.example.json` to `config.json`. `config.json` is gitignored. The bot refuses to start while `YOUR_APP_ID` or `YOUR_OWNER_OPENID` are still in place, while either secret environment variable is missing, or while `codex.repo_path` is not a directory. `--check-config` reports those problems and does not print secret values.
+Copy `config.example.json` to `config.json`. `config.json` is gitignored. `--check-config` fails while `YOUR_APP_ID` or `YOUR_OWNER_OPENID` are still in place, while either secret environment variable is missing, or while `codex.repo_path` is not a directory. It does not print secret values. The process also refuses to start for those problems, with one exception: when `qq.owner_openid` is still `YOUR_OWNER_OPENID` and that is the only problem, it starts only so a private chat can answer `whoami`. That placeholder is not an owner and cannot approve. Group tickets stay off until you set the openid and restart.
 
 ## Group commands
 
@@ -64,7 +64,35 @@ On the PC, the same three choices queue the work for the running bridge:
 
 The command writes the job into the local database. It does not ask QQ who you are. Anyone who can run it on this PC can approve.
 
-Other commands: `查看 #12`, `列表`, `whoami`, `帮助`. `whoami` replies with your user openid and the group openid so you can paste them into `config.json`.
+Other commands: `查看 #12`, `列表`, `whoami`, `帮助`. In a group, `whoami` replies with your user openid and the group openid so you can paste them into `config.json`.
+
+## Private chat
+
+The configured owner can talk to the bot in a QQ private chat, without adding it to a group first. These owner commands are the same ones that already work in a group:
+
+- `whoami`
+- `帮助` or `help`
+- `列表`
+- `查看 #12`
+- a supplement that names the ticket, such as `#12 补充复现步骤`
+- the three approval forms: `批准 #12`, `批准 #12，开pr`, and `批准 #12，在新工作树开pr`
+
+`列表` shows tickets from every group, with that group's openid on each line. `查看`, a supplement, and an approval find the ticket by id, including a ticket that was opened in another group. Only the configured owner's openid counts for approval. The placeholder `YOUR_OWNER_OPENID` never counts.
+
+A private message from the owner that does not name a ticket id is a conversation with the bot. It does not create a ticket, and it is not written into someone else's ticket. Creating a ticket still happens in a group, by @ the bot.
+
+A private message from anyone else is ignored. It does not create or change a ticket, it is not treated as approval, and the bot does not reply with ticket contents.
+
+The reply to a private message goes back to that private chat (`POST /v2/users/{user_openid}/messages`), including a later Codex conclusion for that message. It is not posted to a group.
+
+`whoami` in private chat returns your user openid and says there is no group openid. The group openid still comes from `whoami` in the group.
+
+These still require a group:
+
+- Creating a ticket, including one from the owner
+- Anyone who is not the owner using the bot
+- Learning a group openid
+- The group's switch that allows the bot to speak proactively, for replies that belong to the group
 
 ## Codex sessions
 
@@ -97,6 +125,8 @@ Bug tickets are posted as group text, including when the conclusion is longer th
 
 Feature tickets of 500 characters or fewer are posted as text. Above 500 characters, the bot uploads a Markdown file (`ticket-12.md`) and sends a short caption that also contains the ticket id. The count is Unicode code points (`len` of the text), not UTF-8 bytes. A 500-character Chinese reply is 1500 bytes and still goes out as text. Counting bytes would push ordinary Chinese plans into files.
 
+A private-chat file uses the C2C upload, `POST /v2/users/{user_openid}/files`, with the same JSON body as a group file (`file_type` 4 and base64 `file_data`). The returned `file_info` is only valid in that private chat, so it is never sent to a group. The direct upload limit is 5MB. If the file is larger than that, or the upload or the media message fails, the bridge sends the Markdown as text parts in the private chat instead. Each part includes the ticket id, using the same split as a long bug conclusion.
+
 ## QQ bot setup
 
 1. Create a bot on the [QQ bot open platform](https://bot.q.qq.com/) and copy the app id into `qq.app_id`.
@@ -113,7 +143,7 @@ Feature tickets of 500 characters or fewer are posted as text. Above 500 charact
 6. In the group, the group owner should allow the bot to speak proactively (允许机器人主动在群聊内发言). Leave the receive setting at @ only, or enable all messages if you want ticket ids to work without an @. Creating a ticket still requires an @.
 7. Passive replies last about 60 minutes and allow 5 replies per message (50 when the bot's developer is that group's owner or admin). `qq.passive_reply_limit` defaults to 5. Raise it only if your bot qualifies for the higher cap. After the window or the count is used up, the bot sends the same reply as a proactive message, which needs the group switch above.
 
-Intents are group and C2C (`1 << 25`). Private chats are ignored. Tickets come from the group.
+Intents are group and C2C (`1 << 25`). Tickets still come from the group. The configured owner can also use the private chat above. Private messages from anyone else are ignored.
 
 ## Codex on the PC
 
@@ -165,7 +195,7 @@ copy config.example.json config.json
 .\scripts\start-bridge.ps1
 ```
 
-In the group, @ the bot with `whoami`, copy your openid into `qq.owner_openid`, and restart. Optionally copy the group openid into `qq.group_openids` when the bot is in more than one group.
+Send the bot `whoami` in a private chat and copy your openid into `qq.owner_openid`. `--check-config` fails while that value is still `YOUR_OWNER_OPENID`, and the bridge refuses to run ticket commands until it is set. If the placeholder is the only problem, starting the process answers that private `whoami` and ignores everything else. Save the openid and restart. In a group, @ the bot with `whoami` when you also need the group openid. Copy it into `qq.group_openids` when the bot is in more than one group.
 
 ### Start at logon
 
@@ -194,4 +224,4 @@ A short network drop uses the gateway resume frame (saved session id and sequenc
 .\.venv\Scripts\python -m pytest
 ```
 
-The tests cover ticket isolation, owner-only approval, the three approval forms, the fixed worktree sync, read-only Codex until approval, and bug text versus feature files. They do not call QQ, Codex, or GitHub. Git runs against temporary repositories.
+The tests cover ticket isolation, owner-only approval, the three approval forms, the fixed worktree sync, read-only Codex until approval, bug text versus feature files, owner commands in a private chat, and private messages from anyone else being ignored. They do not call QQ, Codex, or GitHub. Git runs against temporary repositories.

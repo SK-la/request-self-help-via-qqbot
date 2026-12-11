@@ -25,7 +25,7 @@ from qq_codex_bridge.parse import (
     WhoamiCommand,
     parse_command,
 )
-from qq_codex_bridge.policy import can_append, can_approve, can_view, is_owner
+from qq_codex_bridge.policy import can_append, can_approve, can_view, is_owner, owner_is_configured
 from qq_codex_bridge.prompts import implement_prompt, refine_prompt
 from qq_codex_bridge.replies import FileReply, chunk_bug_text, format_codex_reply
 from qq_codex_bridge.store import Store, utc_now
@@ -35,6 +35,15 @@ _HELP = (
     "新开工单请写明类型和标题，例如：功能 连打判定，或 bug 谱面偏移。\n"
     "补充时必须带上工单号，例如 #12 补充复现步骤。没有工单号的群消息不会进入任何工单。\n"
     "同一个人可以有多张工单，只能用工单号区分。\n"
+    "实现只能由所有者批准，并且要写成下面三种之一：\n"
+    "批准 #12\n"
+    "批准 #12，开pr\n"
+    "批准 #12，在新工作树开pr"
+)
+_PRIVATE_HELP = (
+    "私聊不会新开工单。新工单请在群里 @ 我。\n"
+    "查看：查看 #12。列表会列出所有群的工单。\n"
+    "补充必须带上工单号，例如 #12 补充复现步骤。没有工单号的私聊不会写入任何工单。\n"
     "实现只能由所有者批准，并且要写成下面三种之一：\n"
     "批准 #12\n"
     "批准 #12，开pr\n"
@@ -89,6 +98,10 @@ class Bridge:
         return self.store.requeue_running_jobs()
 
     def handle(self, message: GroupMessage) -> list[Delivery]:
+        if message.channel == "c2c":
+            return self._handle_private(message)
+        if not owner_is_configured(self.owner_openid):
+            return []
         if self.allowed_groups and message.group_openid not in self.allowed_groups:
             return []
         if not self.store.mark_seen(message.message_id, message.received_at):
@@ -130,6 +143,42 @@ class Bridge:
             return [self._chat(message)]
         return [self._say(message, _HELP)]
 
+    def _handle_private(self, message: GroupMessage) -> list[Delivery]:
+        if not self.store.mark_seen(message.message_id, message.received_at):
+            return []
+        command = parse_command(message.text)
+        if not owner_is_configured(self.owner_openid):
+            if isinstance(command, WhoamiCommand):
+                return [self._say(message, _bootstrap_whoami(message.sender_openid))]
+            return []
+        if not is_owner(message.sender_openid, self.owner_openid):
+            return []
+        if isinstance(command, (CreateCommand, InvalidCreate, ChatCommand)):
+            return [self._chat(message)]
+        if isinstance(command, AppendCommand):
+            return self._append(message, command)
+        if isinstance(command, ApproveCommand):
+            return self._approve(message, command)
+        if isinstance(command, UnclearApproval):
+            return self._unclear(message, command)
+        if isinstance(command, ViewCommand):
+            return self._view(message, command)
+        if isinstance(command, ListCommand):
+            return [self._list(message)]
+        if isinstance(command, WhoamiCommand):
+            return [
+                self._say(
+                    message,
+                    f"你的 openid：{message.sender_openid}\n这是私聊，没有群 openid。",
+                )
+            ]
+        if isinstance(command, HelpCommand):
+            return [self._say(message, _PRIVATE_HELP)]
+        if isinstance(command, AmbiguousCommand):
+            listed = "、".join(f"#{ticket_id}" for ticket_id in command.ticket_ids)
+            return [self._say(message, f"这条消息同时点了 {listed}，没有写入任何工单。一次只写一个工单号。")]
+        return [self._say(message, _PRIVATE_HELP)]
+
     def execute_next(self, runner: CodexRunner) -> Step:
         job = self.store.claim_next_job()
         if job is None:
@@ -170,7 +219,16 @@ class Bridge:
             if previous == str(exc):
                 return Step([], 15)
             return Step(
-                [self._delivery(job.group_openid, job.source_msg_id, job.received_at, f"#{job.ticket_id} {exc}", job.ticket_id)],
+                [
+                    self._delivery(
+                        job.group_openid,
+                        job.source_msg_id,
+                        job.received_at,
+                        f"#{job.ticket_id} {exc}",
+                        job.ticket_id,
+                        channel=job.reply_channel,
+                    )
+                ],
                 15,
             )
         except WorkspaceFailed as exc:
@@ -217,6 +275,7 @@ class Bridge:
                         file_name=formatted.filename,
                         file_markdown=formatted.markdown,
                         ticket_id=ticket.id,
+                        channel=job.reply_channel,
                     )
                 ],
                 0,
@@ -231,6 +290,7 @@ class Bridge:
                         received_at=job.received_at,
                         text=part,
                         ticket_id=ticket.id,
+                        channel=job.reply_channel,
                     )
                     for part in parts
                 ],
@@ -244,6 +304,7 @@ class Bridge:
                     received_at=job.received_at,
                     text=formatted.text,
                     ticket_id=ticket.id,
+                    channel=job.reply_channel,
                 )
             ],
             0,
@@ -323,6 +384,7 @@ class Bridge:
                     job.received_at,
                     f"#{job.ticket_id} Codex 连续失败，工单还在。恢复后可以再 @ 我并发送 #{job.ticket_id} 补充说明，重新排队。",
                     job.ticket_id,
+                    channel=job.reply_channel,
                 )
             ],
             0,
@@ -347,7 +409,7 @@ class Bridge:
 
     def _append(self, message: GroupMessage, command: AppendCommand) -> list[Delivery]:
         ticket = self.store.get_ticket(command.ticket_id)
-        if ticket is None or ticket.group_openid != message.group_openid:
+        if not self._in_room(message, ticket):
             return [self._say(message, f"没有找到工单 #{command.ticket_id}。")]
         if not can_append(message.sender_openid, ticket, self.owner_openid):
             return [self._say(message, f"不能写入 #{ticket.id}。只有提交者本人可以补充，所有者除外。")]
@@ -358,8 +420,9 @@ class Bridge:
             sender_openid=message.sender_openid,
             body=command.text,
             source_msg_id=message.message_id,
-            group_openid=message.group_openid,
+            group_openid=self._reply_target(message),
             received_at=message.received_at,
+            reply_channel=message.channel,
         )
         return [self._say(message, f"已把这条说明记入 #{ticket.id}，正在只读细化。")]
 
@@ -372,6 +435,7 @@ class Bridge:
             source_msg_id=message.message_id,
             received_at=message.received_at,
             trusted_pc=False,
+            channel=message.channel,
         )
         return [self._say(message, text)]
 
@@ -379,7 +443,7 @@ class Bridge:
         if not can_approve(message.sender_openid, self.owner_openid):
             return [self._say(message, _ignored(command.ticket_id))]
         ticket = self.store.get_ticket(command.ticket_id)
-        if ticket is None or ticket.group_openid != message.group_openid:
+        if not self._in_room(message, ticket):
             return [self._say(message, f"没有找到工单 #{command.ticket_id}。")]
         return [self._say(message, _forms_hint(command.ticket_id))]
 
@@ -393,13 +457,15 @@ class Bridge:
         source_msg_id: str,
         received_at,
         trusted_pc: bool,
+        channel: str = "group",
     ) -> str:
         if mode not in _APPROVED:
             return _forms_hint(ticket_id)
         if not trusted_pc and not can_approve(sender_openid, self.owner_openid):
             return _ignored(ticket_id)
         ticket = self.store.get_ticket(ticket_id)
-        if ticket is None or (not trusted_pc and ticket.group_openid != group_openid):
+        in_room = ticket is not None and (channel == "c2c" or ticket.group_openid == group_openid)
+        if ticket is None or (not trusted_pc and not in_room):
             return f"没有找到工单 #{ticket_id}。"
         if ticket.status in {"approved", "implementing"}:
             return f"工单 #{ticket.id} 已经在实现队列里。"
@@ -409,18 +475,20 @@ class Bridge:
             return f"工单 #{ticket.id} 当前状态是 {ticket.status}，还不能批准实现。"
         if not ticket.codex_session_id:
             return f"工单 #{ticket.id} 还没有完成只读细化，暂时不能实现。"
+        destination = sender_openid if channel == "c2c" else ticket.group_openid
         self.store.enqueue_implement(
             ticket_id=ticket.id,
             source_msg_id=source_msg_id,
-            group_openid=ticket.group_openid,
+            group_openid=destination,
             received_at=received_at,
             approval_mode=mode,
+            reply_channel="c2c" if channel == "c2c" else "group",
         )
         return _APPROVED[mode].format(ticket_id=ticket.id)
 
     def _view(self, message: GroupMessage, command: ViewCommand) -> list[Delivery]:
         ticket = self.store.get_ticket(command.ticket_id)
-        if ticket is None or ticket.group_openid != message.group_openid:
+        if not self._in_room(message, ticket):
             return [self._say(message, f"没有找到工单 #{command.ticket_id}。")]
         if not can_view(message.sender_openid, ticket, self.owner_openid):
             return [self._say(message, f"不能查看 #{ticket.id}。")]
@@ -436,13 +504,19 @@ class Bridge:
         return [self._say(message, "\n".join(lines))]
 
     def _list(self, message: GroupMessage) -> Delivery:
-        submitter = None if is_owner(message.sender_openid, self.owner_openid) else message.sender_openid
-        tickets = self.store.list_tickets(group_openid=message.group_openid, submitter_openid=submitter)
+        if message.channel == "c2c":
+            tickets = self.store.list_tickets_any_group()
+        else:
+            submitter = None if is_owner(message.sender_openid, self.owner_openid) else message.sender_openid
+            tickets = self.store.list_tickets(group_openid=message.group_openid, submitter_openid=submitter)
         if not tickets:
             return self._say(message, "当前没有工单。")
-        lines = [
-            f"#{ticket.id} {ticket.kind} {ticket.topic} [{ticket.status}]" for ticket in tickets
-        ]
+        lines = []
+        for ticket in tickets:
+            line = f"#{ticket.id} {ticket.kind} {ticket.topic} [{ticket.status}]"
+            if message.channel == "c2c":
+                line = f"{line} 群 {ticket.group_openid}"
+            lines.append(line)
         return self._say(message, "\n".join(lines))
 
     def _chat(self, message: GroupMessage) -> Delivery:
@@ -454,13 +528,26 @@ class Bridge:
             )
         return self._say(message, _HELP)
 
+    def _in_room(self, message: GroupMessage, ticket) -> bool:
+        if ticket is None:
+            return False
+        if message.channel == "c2c":
+            return True
+        return ticket.group_openid == message.group_openid
+
+    def _reply_target(self, message: GroupMessage) -> str:
+        if message.channel == "c2c":
+            return message.sender_openid
+        return message.group_openid
+
     def _say(self, message: GroupMessage, text: str) -> Delivery:
         return self._delivery(
-            message.group_openid,
+            self._reply_target(message),
             message.message_id,
             message.received_at,
             text,
             None,
+            channel=message.channel,
         )
 
     def _delivery(
@@ -470,6 +557,7 @@ class Bridge:
         received_at,
         text: str,
         ticket_id: int | None,
+        channel: str = "group",
     ) -> Delivery:
         return Delivery(
             group_openid=group_openid,
@@ -477,11 +565,21 @@ class Bridge:
             received_at=received_at,
             text=text,
             ticket_id=ticket_id,
+            channel=channel if channel in {"group", "c2c"} else "group",
         )
 
 
 def _addresses_ticket(command: object) -> bool:
     return isinstance(command, (AppendCommand, ApproveCommand, UnclearApproval, ViewCommand, AmbiguousCommand))
+
+
+def _bootstrap_whoami(sender_openid: str) -> str:
+    return (
+        f"你的 openid：{sender_openid}\n"
+        "这是私聊，没有群 openid。\n"
+        "qq.owner_openid 还是占位符，所以现在不能批准、查看或修改工单。\n"
+        "把上面的 openid 写进配置后重启。"
+    )
 
 
 def _ignored(ticket_id: int) -> str:

@@ -1,6 +1,8 @@
-"""QQ bot gateway payloads and group-event parsing.
+"""QQ bot gateway payloads and inbound event parsing.
 
 The connection is an outbound WebSocket. This module does not open a socket.
+Group events and the owner's private chat (`C2C_MESSAGE_CREATE`) both become
+messages. The private-chat sender is `author.user_openid`.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ OP_HEARTBEAT_ACK = 11
 INTENT_GROUP_AND_C2C = 1 << 25
 
 _GROUP_EVENTS = {"GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"}
+_C2C_EVENT = "C2C_MESSAGE_CREATE"
 
 
 def bot_token(access_token: str) -> str:
@@ -126,8 +129,16 @@ def sender_identity(author: dict) -> str:
 
 
 def group_message_from_dispatch(event_type: str, data: dict, received_at: datetime) -> GroupMessage | None:
-    if event_type not in _GROUP_EVENTS or not isinstance(data, dict):
+    if not isinstance(data, dict):
         return None
+    if event_type in _GROUP_EVENTS:
+        return _group_message(event_type, data, received_at)
+    if event_type == _C2C_EVENT:
+        return _c2c_message(data, received_at)
+    return None
+
+
+def _group_message(event_type: str, data: dict, received_at: datetime) -> GroupMessage | None:
     author = data.get("author") if isinstance(data.get("author"), dict) else {}
     if author.get("bot") is True:
         return None
@@ -145,6 +156,27 @@ def group_message_from_dispatch(event_type: str, data: dict, received_at: dateti
         text=text,
         mentioned=event_type == "GROUP_AT_MESSAGE_CREATE",
         received_at=when,
+        channel="group",
+    )
+
+
+def _c2c_message(data: dict, received_at: datetime) -> GroupMessage | None:
+    author = data.get("author") if isinstance(data.get("author"), dict) else {}
+    if author.get("bot") is True:
+        return None
+    message_id = str(data.get("id") or "").strip()
+    sender = str(author.get("user_openid") or "").strip() or str(author.get("id") or "").strip()
+    if not message_id or not sender:
+        return None
+    text = data.get("content") if isinstance(data.get("content"), str) else ""
+    return GroupMessage(
+        message_id=message_id,
+        group_openid="",
+        sender_openid=sender,
+        text=text,
+        mentioned=True,
+        received_at=_event_time(data.get("timestamp"), received_at),
+        channel="c2c",
     )
 
 

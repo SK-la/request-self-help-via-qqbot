@@ -1,8 +1,8 @@
-"""Turn a delivery into passive or proactive group sends.
+"""Turn a delivery into passive or proactive sends.
 
 Passive replies use the triggering msg_id, a 60-minute window, and a reply
-count. When that budget is gone, the same text or file is sent with no msg_id,
-which is a proactive group message.
+count. When that budget is gone, the same text or file is sent with no msg_id.
+`channel` keeps a private-chat reply on the C2C API.
 """
 
 from __future__ import annotations
@@ -22,6 +22,8 @@ class PlannedSend:
     text: str | None = None
     file_name: str | None = None
     file_bytes: bytes | None = None
+    channel: str = "group"
+    ticket_id: int | None = None
 
 
 def plan_sends(
@@ -67,6 +69,8 @@ def plan_sends(
                 text=text,
                 file_name=filename,
                 file_bytes=file_bytes,
+                channel=delivery.channel,
+                ticket_id=delivery.ticket_id,
             )
         )
     return planned

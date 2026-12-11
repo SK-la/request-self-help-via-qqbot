@@ -22,6 +22,10 @@ class QQApiError(RuntimeError):
     pass
 
 
+# Direct binary upload on the C2C file API is limited to 5MB.
+C2C_BINARY_UPLOAD_LIMIT = 5 * 1024 * 1024
+
+
 def build_token_body(app_id: str, client_secret: str) -> dict:
     return {"appId": app_id, "clientSecret": client_secret}
 
@@ -97,10 +101,10 @@ class QQApi:
         return url
 
     def send_text(self, group_openid: str, content: str, msg_id: str | None, msg_seq: int | None) -> None:
-        self._post(
-            f"/v2/groups/{_quote(group_openid)}/messages",
-            build_group_text(content, msg_id, msg_seq),
-        )
+        self._send_text("groups", group_openid, content, msg_id, msg_seq)
+
+    def send_c2c_text(self, user_openid: str, content: str, msg_id: str | None, msg_seq: int | None) -> None:
+        self._send_text("users", user_openid, content, msg_id, msg_seq)
 
     def send_markdown_file(
         self,
@@ -110,15 +114,52 @@ class QQApi:
         msg_id: str | None,
         msg_seq: int | None,
     ) -> None:
+        self._send_file("groups", group_openid, filename, content, msg_id, msg_seq)
+
+    def send_c2c_file(
+        self,
+        user_openid: str,
+        filename: str,
+        content: bytes,
+        msg_id: str | None,
+        msg_seq: int | None,
+    ) -> None:
+        """Upload and send a file in a private chat.
+
+        The body matches the group upload. The path is `/v2/users/{openid}/files`
+        and the returned file_info can only be posted to that private chat.
+        """
+
+        self._send_file("users", user_openid, filename, content, msg_id, msg_seq)
+
+    def _send_text(
+        self,
+        scope: str,
+        openid: str,
+        content: str,
+        msg_id: str | None,
+        msg_seq: int | None,
+    ) -> None:
+        self._post(f"/v2/{scope}/{_quote(openid)}/messages", build_group_text(content, msg_id, msg_seq))
+
+    def _send_file(
+        self,
+        scope: str,
+        openid: str,
+        filename: str,
+        content: bytes,
+        msg_id: str | None,
+        msg_seq: int | None,
+    ) -> None:
         uploaded = self._post(
-            f"/v2/groups/{_quote(group_openid)}/files",
+            f"/v2/{scope}/{_quote(openid)}/files",
             build_file_upload(filename, content),
         )
         file_info = uploaded.get("file_info")
         if not isinstance(file_info, str) or not file_info:
             raise QQApiError("file upload did not return file_info")
         self._post(
-            f"/v2/groups/{_quote(group_openid)}/messages",
+            f"/v2/{scope}/{_quote(openid)}/messages",
             build_group_file(file_info, msg_id, msg_seq),
         )
 

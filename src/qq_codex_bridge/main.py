@@ -13,6 +13,8 @@ from qq_codex_bridge.runtime import serve
 from qq_codex_bridge.service import Bridge
 from qq_codex_bridge.store import Store
 
+_OWNER_PLACEHOLDER_PROBLEM = "qq.owner_openid is still a placeholder"
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="QQ group ticket bridge for a local Codex CLI")
@@ -56,16 +58,29 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.approve is not None:
         return _approve_on_pc(config, args.approve, _approval_mode(args))
-    if problems:
+    blockers = problems_that_block_start(problems)
+    if blockers:
         print("refusing to start:", file=sys.stderr)
-        for problem in problems:
+        for problem in blockers:
             print(f"- {problem}", file=sys.stderr)
         return 1
+    if problems:
+        print(
+            "qq.owner_openid is still a placeholder. "
+            "Private chat answers whoami only, and group tickets stay off until you set it and restart.",
+            file=sys.stderr,
+        )
     try:
         asyncio.run(serve(config))
     except KeyboardInterrupt:
         return 0
     return 0
+
+
+def problems_that_block_start(problems: list[str]) -> list[str]:
+    """The owner placeholder does not block a private-chat whoami start."""
+
+    return [item for item in problems if item != _OWNER_PLACEHOLDER_PROBLEM]
 
 
 def _approval_mode(args) -> str:

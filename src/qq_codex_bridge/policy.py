@@ -5,8 +5,15 @@ from __future__ import annotations
 from qq_codex_bridge.models import Ticket
 
 
+def owner_is_configured(owner_openid: str) -> bool:
+    value = owner_openid.strip()
+    if not value or value == "YOUR_OWNER_OPENID":
+        return False
+    return True
+
+
 def is_owner(sender_openid: str, owner_openid: str) -> bool:
-    return bool(owner_openid) and sender_openid == owner_openid
+    return owner_is_configured(owner_openid) and sender_openid == owner_openid
 
 
 def can_append(sender_openid: str, ticket: Ticket, owner_openid: str) -> bool:
