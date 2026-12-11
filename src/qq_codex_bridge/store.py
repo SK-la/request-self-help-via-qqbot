@@ -82,6 +82,14 @@ def _iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat()
 
 
+def _text_column(row: sqlite3.Row, name: str) -> str:
+    names = list(row.keys())
+    value = row[int(names.index(name))]
+    if value is None:
+        return ""
+    return str(value)
+
+
 def _parse_iso(value: str) -> datetime:
     parsed = datetime.fromisoformat(value)
     if parsed.tzinfo is None:
@@ -578,10 +586,10 @@ class Store:
             received_at=_parse_iso(row["received_at"]),
             attempts=row["attempts"],
             last_error=row["last_error"],
-            approval_mode=row["approval_mode"],
-            branch_name=row["branch_name"],
-            worktree_path=row["worktree_path"],
-            base_sha=row["base_sha"],
+            approval_mode=_text_column(row, "approval_mode"),
+            branch_name=_text_column(row, "branch_name"),
+            worktree_path=_text_column(row, "worktree_path"),
+            base_sha=_text_column(row, "base_sha"),
         )
 
     def _migrate(self) -> None:
