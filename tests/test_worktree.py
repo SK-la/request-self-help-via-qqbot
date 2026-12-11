@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -426,6 +427,25 @@ def test_old_database_gains_approval_columns(tmp_path):
     connection.commit()
     connection.close()
     store = Store(path)
-    columns = {row[1] for row in store._conn.execute("PRAGMA table_info(jobs)")}
-    assert {"approval_mode", "branch_name", "worktree_path", "base_sha"} <= columns
+    columns = {row[1]: row[3] for row in store._conn.execute("PRAGMA table_info(jobs)")}
+    assert {
+        "approval_mode",
+        "branch_name",
+        "worktree_path",
+        "base_sha",
+        "idle_status",
+        "question_day",
+        "question_text",
+    } <= set(columns)
+    assert columns["ticket_id"] == 0
+    queued = store.enqueue_question(
+        day="2026-12-11",
+        text="怎么用",
+        source_msg_id="q-old",
+        group_openid="g",
+        received_at=datetime(2026, 12, 11, tzinfo=timezone.utc),
+    )
+    assert queued.ticket_id is None
+    assert queued.kind == "question"
+    assert store.list_tickets_any_group() == []
     store.close()

@@ -145,6 +145,8 @@ def test_non_owner_private_chat_is_ignored(tmp_path):
         "#1 实施，做完开pr",
         "功能 新需求",
         "秘密细节",
+        "查询 秘密",
+        "咨询 wiki",
     ]
     for index, text in enumerate(phrases):
         assert bridge.handle(c2c(BOB, text, mid=f"n{index}")) == []

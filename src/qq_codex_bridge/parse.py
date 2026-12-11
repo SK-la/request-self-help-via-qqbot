@@ -1,7 +1,8 @@
 """Turn one group message into a command.
 
 Routing never uses "the sender's latest ticket". A message enters an existing
-ticket only when that message names the ticket id.
+ticket only when that message names the ticket id. A message with no command,
+or one that starts with 查询 or 咨询 and does not name a ticket, is a question.
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ _VIEW = re.compile(
 _LIST = re.compile(r"^(?:列表|list|我的工单)\s*$", re.IGNORECASE)
 _WHOAMI = re.compile(r"^(?:whoami|我是谁)\s*$", re.IGNORECASE)
 _HELP = re.compile(r"^(?:帮助|help|[?？])\s*$", re.IGNORECASE)
+_QUESTION_KEYS = ("查询", "咨询")
 # Destination comes from the owner's words. It does not have to be one exact command.
 _WORKTREE_PR_TEXT = re.compile(
     r"(?<![不别])在新工作树开\s*(?:个|一个|一下)?\s*pr",
@@ -114,7 +116,9 @@ class AmbiguousCommand:
 
 
 @dataclass(frozen=True)
-class ChatCommand:
+class QuestionCommand:
+    """A read-only question. `text` is empty when 查询 or 咨询 has no body."""
+
     text: str
 
 
@@ -129,7 +133,7 @@ Command = (
     | WhoamiCommand
     | HelpCommand
     | AmbiguousCommand
-    | ChatCommand
+    | QuestionCommand
 )
 
 
@@ -246,7 +250,23 @@ def parse_command(text: str) -> Command:
         return AmbiguousCommand(ticket_ids=ticket_ids)
     if len(ticket_ids) == 1:
         return AppendCommand(ticket_id=ticket_ids[0], text=message)
-    return ChatCommand(text=message)
+    question = _question_body(message)
+    if question is not None:
+        return QuestionCommand(text=question)
+    return QuestionCommand(text=message)
+
+
+def _question_body(message: str) -> str | None:
+    """Return the body after 查询 or 咨询, or None when the message is not that command."""
+
+    for key in _QUESTION_KEYS:
+        if not message.startswith(key):
+            continue
+        rest = message[len(key) :]
+        if rest.startswith(":") or rest.startswith("："):
+            rest = rest[1:]
+        return rest.strip()
+    return None
 
 
 def _match_create(message: str) -> CreateCommand | InvalidCreate | None:

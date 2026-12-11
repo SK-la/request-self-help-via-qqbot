@@ -12,7 +12,7 @@ from qq_codex_bridge.locking import InstanceLock
 from qq_codex_bridge.outbound import plan_sends
 from qq_codex_bridge.qq_api import C2C_BINARY_UPLOAD_LIMIT, QQApi
 from qq_codex_bridge.qq_gateway import run_gateway
-from qq_codex_bridge.replies import markdown_as_text_parts
+from qq_codex_bridge.replies import chunk_plain_text, markdown_as_text_parts
 from qq_codex_bridge.service import Bridge
 from qq_codex_bridge.store import Store, utc_now
 from qq_codex_bridge.worktree import GitWorkspace
@@ -82,7 +82,10 @@ class GroupSender:
         else:
             log.warning("c2c markdown exceeds the binary upload limit; sending text")
         markdown = item.file_bytes.decode("utf-8", errors="replace")
-        parts = markdown_as_text_parts(markdown, item.ticket_id or 0)
+        if item.ticket_id is None:
+            parts = chunk_plain_text(markdown)
+        else:
+            parts = markdown_as_text_parts(markdown, item.ticket_id)
         for offset, part in enumerate(parts):
             seq = None if item.msg_seq is None else item.msg_seq + offset
             self._send_c2c_text(item.group_openid, part, item.msg_id, seq)

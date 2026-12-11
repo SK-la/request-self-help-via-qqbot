@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, tzinfo, timezone
 from pathlib import Path
 
 from qq_codex_bridge.models import Job, Note, Ticket, TicketKind
@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS notes (
 );
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ticket_id INTEGER NOT NULL,
+    ticket_id INTEGER,
     kind TEXT NOT NULL,
     status TEXT NOT NULL,
     note_id INTEGER,
@@ -51,9 +51,16 @@ CREATE TABLE IF NOT EXISTS jobs (
     worktree_path TEXT NOT NULL DEFAULT '',
     base_sha TEXT NOT NULL DEFAULT '',
     idle_status TEXT NOT NULL DEFAULT '',
+    question_day TEXT NOT NULL DEFAULT '',
+    question_text TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (ticket_id) REFERENCES tickets(id)
+);
+CREATE TABLE IF NOT EXISTS question_days (
+    day TEXT PRIMARY KEY,
+    codex_session_id TEXT,
+    updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS seen_messages (
     message_id TEXT PRIMARY KEY,
@@ -76,6 +83,21 @@ CREATE INDEX IF NOT EXISTS idx_notes_ticket ON notes(ticket_id, id);
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def local_day(when: datetime, *, tz: tzinfo | None = None) -> str:
+    """Calendar date on this PC for the shared question session.
+
+    The zone is the timezone of the machine running the bridge. Naive values
+    are read as UTC, matching stored event times. The date is chosen when a
+    question is accepted.
+    """
+
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    if tz is None:
+        tz = datetime.now().astimezone().tzinfo
+    return when.astimezone(tz).date().isoformat()
 
 
 def _iso(value: datetime) -> str:
@@ -231,6 +253,46 @@ class Store:
             )
             self._conn.commit()
             return job
+
+    def enqueue_question(
+        self,
+        *,
+        day: str,
+        text: str,
+        source_msg_id: str,
+        group_openid: str,
+        received_at: datetime,
+        reply_channel: str = "group",
+    ) -> Job:
+        """Queue a read-only question. Nothing is written to tickets or notes."""
+
+        with self._lock:
+            job = self._insert_job_locked(
+                ticket_id=None,
+                kind="question",
+                note_id=None,
+                source_msg_id=source_msg_id,
+                group_openid=group_openid,
+                received_at=_iso(received_at),
+                reply_channel=reply_channel,
+                question_day=day,
+                question_text=text,
+            )
+            self._conn.commit()
+            return job
+
+    def question_session_id(self, day: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT codex_session_id FROM question_days WHERE day = ?",
+                (day,),
+            ).fetchone()
+            if row is None:
+                return None
+            session_id = row["codex_session_id"]
+            if session_id is None or not str(session_id):
+                return None
+            return str(session_id)
 
     def enqueue_implement(
         self,
@@ -417,6 +479,29 @@ class Store:
             job = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if job is None:
                 return
+            if job["kind"] == "question":
+                self._conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'done', last_error = '', updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, job_id),
+                )
+                day = _text_column(job, "question_day")
+                if session_id and day:
+                    self._conn.execute(
+                        """
+                        INSERT INTO question_days(day, codex_session_id, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(day) DO UPDATE SET
+                            codex_session_id = excluded.codex_session_id,
+                            updated_at = excluded.updated_at
+                        """,
+                        (day, session_id, now),
+                    )
+                self._conn.commit()
+                return
             ticket = self._conn.execute(
                 "SELECT status FROM tickets WHERE id = ?",
                 (job["ticket_id"],),
@@ -587,7 +672,7 @@ class Store:
     def _insert_job_locked(
         self,
         *,
-        ticket_id: int,
+        ticket_id: int | None,
         kind: str,
         note_id: int | None,
         source_msg_id: str,
@@ -596,6 +681,8 @@ class Store:
         approval_mode: str = "",
         reply_channel: str = "group",
         idle_status: str = "",
+        question_day: str = "",
+        question_text: str = "",
     ) -> Job:
         now = _iso(utc_now())
         channel = reply_channel if reply_channel in {"group", "c2c"} else "group"
@@ -604,8 +691,9 @@ class Store:
             INSERT INTO jobs(
                 ticket_id, kind, status, note_id, source_msg_id, group_openid,
                 reply_channel, received_at, attempts, last_error, approval_mode,
-                branch_name, worktree_path, base_sha, idle_status, created_at, updated_at
-            ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, 0, '', ?, '', '', '', ?, ?, ?)
+                branch_name, worktree_path, base_sha, idle_status, question_day,
+                question_text, created_at, updated_at
+            ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, 0, '', ?, '', '', '', ?, ?, ?, ?, ?)
             """,
             (
                 ticket_id,
@@ -617,6 +705,8 @@ class Store:
                 received_at,
                 approval_mode,
                 idle_status if idle_status in {"refining", "implemented"} else "",
+                question_day,
+                question_text,
                 now,
                 now,
             ),
@@ -664,6 +754,8 @@ class Store:
             base_sha=_text_column(row, "base_sha"),
             reply_channel=_text_column(row, "reply_channel") or "group",
             idle_status=_text_column(row, "idle_status"),
+            question_day=_text_column(row, "question_day"),
+            question_text=_text_column(row, "question_text"),
         )
 
     def _migrate(self) -> None:
@@ -675,6 +767,66 @@ class Store:
             ("base_sha", "TEXT NOT NULL DEFAULT ''"),
             ("reply_channel", "TEXT NOT NULL DEFAULT 'group'"),
             ("idle_status", "TEXT NOT NULL DEFAULT ''"),
+            ("question_day", "TEXT NOT NULL DEFAULT ''"),
+            ("question_text", "TEXT NOT NULL DEFAULT ''"),
         ):
             if name not in columns:
                 self._conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS question_days (
+                day TEXT PRIMARY KEY,
+                codex_session_id TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        notnull = {row[1]: row[3] for row in self._conn.execute("PRAGMA table_info(jobs)")}
+        if notnull.get("ticket_id") == 1:
+            self._rebuild_jobs_nullable_ticket()
+
+    def _rebuild_jobs_nullable_ticket(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE jobs_migrated (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id INTEGER,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                note_id INTEGER,
+                source_msg_id TEXT NOT NULL,
+                group_openid TEXT NOT NULL,
+                reply_channel TEXT NOT NULL DEFAULT 'group',
+                received_at TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                approval_mode TEXT NOT NULL DEFAULT '',
+                branch_name TEXT NOT NULL DEFAULT '',
+                worktree_path TEXT NOT NULL DEFAULT '',
+                base_sha TEXT NOT NULL DEFAULT '',
+                idle_status TEXT NOT NULL DEFAULT '',
+                question_day TEXT NOT NULL DEFAULT '',
+                question_text TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (ticket_id) REFERENCES tickets(id)
+            );
+            INSERT INTO jobs_migrated(
+                id, ticket_id, kind, status, note_id, source_msg_id, group_openid,
+                reply_channel, received_at, attempts, last_error, approval_mode,
+                branch_name, worktree_path, base_sha, idle_status, question_day,
+                question_text, created_at, updated_at
+            )
+            SELECT
+                id, ticket_id, kind, status, note_id, source_msg_id, group_openid,
+                COALESCE(reply_channel, 'group'), received_at, attempts, last_error,
+                COALESCE(approval_mode, ''), COALESCE(branch_name, ''),
+                COALESCE(worktree_path, ''), COALESCE(base_sha, ''),
+                COALESCE(idle_status, ''), COALESCE(question_day, ''),
+                COALESCE(question_text, ''), created_at, updated_at
+            FROM jobs;
+            DROP TABLE jobs;
+            ALTER TABLE jobs_migrated RENAME TO jobs;
+            CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
+            """
+        )

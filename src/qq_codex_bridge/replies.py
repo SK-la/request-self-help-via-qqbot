@@ -8,6 +8,9 @@ that count are uploaded as a Markdown file. Bug conclusions stay chat text
 even when they are longer than 500 characters. Very long bug text is split
 into several chat messages so one bubble stays within a practical platform
 size, and each part repeats the ticket id.
+
+A question uses that same 500-character threshold. The answer text and, when
+the answer is longer, the Markdown file do not carry a ticket id.
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ def ticket_label(kind: str) -> str:
 @dataclass(frozen=True)
 class TextReply:
     text: str
-    ticket_id: int
+    ticket_id: int | None
 
 
 @dataclass(frozen=True)
@@ -42,7 +45,7 @@ class FileReply:
     caption: str
     filename: str
     markdown: str
-    ticket_id: int
+    ticket_id: int | None
 
 
 def format_codex_reply(
@@ -65,12 +68,56 @@ def format_codex_reply(
     return FileReply(caption=caption, filename=filename, markdown=markdown, ticket_id=ticket_id)
 
 
+def format_question_reply(
+    body: str,
+    *,
+    day: str,
+    inline_max_chars: int = FEATURE_INLINE_MAX_CHARS,
+) -> TextReply | FileReply:
+    """Post a question answer with no ticket id.
+
+    Answers within the feature threshold stay text. Longer answers become one
+    Markdown file named for the local day of the question.
+    """
+
+    conclusion = (body or "").strip() or "（Codex 没有返回正文。）"
+    if len(conclusion) <= inline_max_chars:
+        return TextReply(text=conclusion, ticket_id=None)
+    filename = f"question-{_question_day_label(day)}.md"
+    markdown = f"# 回答\n\n{conclusion}\n"
+    caption = (
+        f"回复有 {len(conclusion)} 个字符，"
+        f"超过 {inline_max_chars} 个字符，已改为 Markdown 文件。"
+    )
+    return FileReply(caption=caption, filename=filename, markdown=markdown, ticket_id=None)
+
+
+def _question_day_label(day: str) -> str:
+    if len(day) == 10 and day[4] == "-" and day[7] == "-" and day.replace("-", "").isdigit():
+        return day
+    return "day"
+
+
 def markdown_as_text_parts(markdown: str, ticket_id: int) -> list[str]:
     """Text parts for a Markdown body when a private chat cannot take the file."""
 
     body = (markdown or "").strip() or "（没有正文。）"
     headed = body if body.startswith(f"#{ticket_id}\n") else f"#{ticket_id}\n{body}"
     return chunk_bug_text(headed, ticket_id)
+
+
+def chunk_plain_text(text: str, *, chunk_chars: int = BUG_TEXT_CHUNK_CHARS) -> list[str]:
+    """Split text that has no ticket id. Used when a question file cannot be uploaded."""
+
+    body = (text or "").strip() or "（没有正文。）"
+    if len(body) <= chunk_chars:
+        return [body]
+    room = chunk_chars - 12
+    if room < 200:
+        room = 200
+    parts = [body[index : index + room] for index in range(0, len(body), room)] or [body]
+    total = len(parts)
+    return [f"({index}/{total})\n{part}" for index, part in enumerate(parts, start=1)]
 
 
 def chunk_bug_text(text: str, ticket_id: int, *, chunk_chars: int = BUG_TEXT_CHUNK_CHARS) -> list[str]:

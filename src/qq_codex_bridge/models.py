@@ -8,7 +8,7 @@ from typing import Literal
 
 TicketKind = Literal["new_feature", "improvement", "feature", "bug"]
 TicketStatus = Literal["refining", "approved", "implementing", "implemented"]
-JobKind = Literal["refine", "implement"]
+JobKind = Literal["refine", "implement", "question"]
 JobStatus = Literal["pending", "running", "done", "failed"]
 CodexMode = Literal["read-only", "workspace-write"]
 ApprovalMode = Literal["fixed", "pr", "worktree_pr"]
@@ -54,7 +54,7 @@ class Note:
 @dataclass(frozen=True)
 class Job:
     id: int
-    ticket_id: int
+    ticket_id: int | None
     kind: JobKind
     status: JobStatus
     note_id: int | None
@@ -69,6 +69,8 @@ class Job:
     base_sha: str = ""
     reply_channel: str = "group"
     idle_status: str = ""
+    question_day: str = ""
+    question_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -92,7 +94,7 @@ class Delivery:
 
 @dataclass(frozen=True)
 class CodexRequest:
-    ticket_id: int
+    ticket_id: int | None
     mode: CodexMode
     session_id: str | None
     prompt: str

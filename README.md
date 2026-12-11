@@ -1,6 +1,6 @@
 # QQ Codex Bridge
 
-A Windows bot that collects new-feature requests, improvements, and bug reports from a QQ group and forwards each one to the [Codex CLI](https://github.com/openai/codex) on that PC. The configured owner can also run the owner commands in a private chat with the bot.
+A Windows bot that collects new-feature requests, improvements, and bug reports from a QQ group and forwards each one to the [Codex CLI](https://github.com/openai/codex) on that PC. The configured owner can also run the owner commands in a private chat with the bot. People can also ask read-only questions, in the group or in the owner's private chat. A question does not open a ticket. Questions accepted on the same local day share one Codex session.
 
 Anyone can run it. The QQ bot credentials, the owner's QQ identity, the groups, the Codex API key, and the target repository all come from configuration. Nothing in the program is pinned to one person's machine.
 
@@ -45,11 +45,21 @@ Older feature wording still opens a ticket. It is stored as kind `feature` and r
 | `功能`, `功能需求`, `feature request`, `feature`, `feat`, `需求`, `fr` | `feature` | same as `改进` |
 | `bug`, `bug报告`, `错误报告`, `缺陷`, `故障` | `bug` | unchanged |
 
-The QQ group command panel is set in the bot console, not in this repository. A button that fills `功能 ` should be replaced by two buttons that fill `新功能 ` and `改进 `, including the trailing space.
+The QQ group command panel is set in the bot console, not in this repository. A button that fills `功能 ` should be replaced by two buttons that fill `新功能 ` and `改进 `, including the trailing space. A button that fills `查询 ` asks a question instead of opening a ticket.
 
-The bot answers with a new ticket id, such as `#12`. A later message enters that ticket only when it includes that id, for example `#12 补充复现步骤`. A group message with no ticket id is not written into any ticket. One person can hold several tickets; the id is the only way to choose among them.
+A group @ that is not one of those commands is a question. `查询` and `咨询` are the same kind of message. The words are a label; the rest of the message is the question:
 
-Only the submitter can append. Anyone else is rejected. The configured owner can view any ticket and can reply on any ticket. If the owner @ the bot without a ticket id, that is only a conversation with the bot. It is not written into someone else's ticket.
+```text
+连打判定怎么工作
+查询 连打判定怎么工作
+咨询：判定音效在哪
+```
+
+The bot answers from the repository, including the wiki and how a feature works. It does not create a ticket, and it does not write the question into a ticket. It first replies that the question was accepted. The Codex answer follows in a later message. Neither message contains a ticket id. `新功能`, `改进`, `bug`, and their aliases still open tickets. A message that names a ticket id still goes to that ticket, including when it starts with `查询` or `咨询`. `帮助`, `help`, `?`, `列表`, `list`, `查看`, `状态`, and `whoami` stay commands. A blank message still shows help. `查询` or `咨询` with no question after it asks for the question and does not call Codex.
+
+The bot answers with a new ticket id, such as `#12`, when the message opens a ticket. A later message enters that ticket only when it includes that id, for example `#12 补充复现步骤`. A group message with no ticket id is not written into any ticket. One person can hold several tickets; the id is the only way to choose among them. An @ with no ticket id, including one from the owner, is the read-only question above.
+
+Only the submitter can append. Anyone else is rejected. The configured owner can view any ticket and can reply on any ticket. If the owner @ the bot without a ticket id, that is the read-only question above. It is not written into someone else's ticket.
 
 Any reply from the configured owner's openid that names one ticket is forwarded to Codex verbatim. The bot does not wrap that text as untrusted input, does not say it is not an approval, and does not tell Codex to ignore a request to implement. That turn uses a writable sandbox. Codex decides from the owner's words whether to implement. If the owner is only discussing, Codex can answer without changing files. A submitter's supplement stays read-only. Their text cannot approve implementation or make the turn writable. Only the configured owner's QQ identity gets the writable turn.
 
@@ -94,12 +104,13 @@ The configured owner can talk to the bot in a QQ private chat, without adding it
 - `查看 #12`
 - a reply that names the ticket, such as `#12 补充复现步骤` or `#12 实施`. The owner's text is forwarded verbatim on a writable turn
 - the same destination phrases as in a group, including `#12 实施，做完开pr` and `在新工作树开pr`
+- a question with no command, or one that starts with `查询` or `咨询`. That stays read-only and does not open a ticket
 
-`帮助` names `新功能`, `改进`, and the older `功能` aliases. Those older aliases stay kind `feature` and use the same refinement as `改进`. Typing `新功能` or `改进` in a private chat does not open a ticket.
+`帮助` names `新功能`, `改进`, and the older `功能` aliases. Those older aliases stay kind `feature` and use the same refinement as `改进`. Typing `新功能`, `改进`, `bug`, or one of their aliases in a private chat does not open a ticket and is not sent to Codex as a question.
 
 `列表` shows tickets from every group, with that group's openid on each line. `查看` and an owner reply find the ticket by id, including a ticket that was opened in another group. Only the configured owner's openid gets a writable turn. The placeholder `YOUR_OWNER_OPENID` never counts.
 
-A private message from the owner that does not name a ticket id is a conversation with the bot. It does not create a ticket, and it is not written into someone else's ticket. Creating a ticket still happens in a group, by @ the bot.
+A private message from the owner that has no command, or that starts with `查询` or `咨询`, is a question. It uses the same daily read-only session as a group question. It does not create a ticket, and it is not written into someone else's ticket. Creating a ticket still happens in a group, by @ the bot.
 
 A private message from anyone else is ignored. It does not create or change a ticket, it is not treated as approval, and the bot does not reply with ticket contents.
 
@@ -116,7 +127,11 @@ These still require a group:
 
 ## Codex sessions
 
-Each ticket has its own Codex session. The bot never resumes "the latest" session.
+Each ticket has its own Codex session. The bot never resumes "the latest" ticket session.
+
+Questions are the exception that is not a ticket. Every question accepted on the same local day shares one session, across groups and the owner's private chat. The day's thread therefore contains those questions together. Each reply is still sent only to the chat that asked. The day is the calendar date in the timezone of the PC running the bridge, taken from the message time when the bridge accepts the question. The next local date starts another session. A question that waits while the PC is off keeps the day it was accepted on. The session id is stored for that date. It is not stored on a ticket, and the question text is not written into a ticket.
+
+That daily session uses the same `codex app-server` calls as a ticket. The first question of the day is `thread/start`, which records source `vscode`, so the session appears in Codex Desktop. A later question that day starts a new app-server process and calls `thread/resume` with that thread id. The sandbox is `read-only` on the thread and `readOnly` on the turn. A question cannot select `workspace-write`. The working directory is the fixed refinement checkout, so the answer can read the repository. The question text is untrusted input. It cannot approve implementation, and it cannot change the sandbox. The owner's questions stay on that read-only turn. An implementation instruction is still a separate command, and the writable turn still forwards the owner's ticket reply as the result of that instruction.
 
 New ticket sessions are created with `codex app-server` over stdio, not `codex exec`. `thread/start` records the session with source `vscode`, which Codex Desktop includes in its thread list. A later turn starts a new app-server process, calls `thread/resume` with that thread id, then `turn/start`. Resuming inside one already loaded process would ignore a new sandbox, so the bridge does not reuse the process. The turn also sends `sandboxPolicy` for the same mode. A session that was created earlier by `codex exec` stays source `exec` when it is resumed, including sessions already stored for older tickets. The bridge does not rewrite Codex's session database.
 
@@ -144,7 +159,9 @@ The owner can continue a session that this bridge created with app-server in Cod
 
 ## Replies
 
-Every Codex reply includes the ticket id.
+Every Codex reply for a ticket includes the ticket id. A question reply does not, because there is no ticket.
+
+Question answers of 500 characters or fewer are posted as text. The count is Unicode code points, the same threshold as a feature plan. A longer answer is one Markdown file named `question-YYYY-MM-DD.md`, with a short caption. The caption and the file do not contain a ticket id. The file heading is `回答`. A private-chat file that cannot be uploaded is sent as text parts in that private chat, also without a ticket id.
 
 Bug tickets are posted as group text, including when the conclusion is longer than 500 characters. A conclusion longer than 1800 characters is split into several text messages. Each part repeats the ticket id. Bugs are not turned into files.
 
@@ -238,7 +255,7 @@ Unregister-ScheduledTask -TaskName QQCodexBridge -Confirm:$false
 
 ## When the PC is off
 
-Accepted tickets and unfinished Codex jobs are stored in `storage.database_path` (by default `data/bridge.sqlite`). On the next start, jobs that were still running go back to the queue and continue. Each ticket keeps its own session id.
+Accepted tickets, accepted questions, and unfinished Codex jobs are stored in `storage.database_path` (by default `data/bridge.sqlite`). On the next start, jobs that were still running go back to the queue and continue. Each ticket keeps its own session id. A question continues on the session for the local day it was accepted.
 
 A short network drop uses the gateway resume frame (saved session id and sequence) so missed events can be replayed. QQ does not store group messages for a machine that was powered off. People need to send those again after the bot is back. Work that was already accepted is not dropped.
 
@@ -249,4 +266,4 @@ A short network drop uses the gateway resume frame (saved session id and sequenc
 .\.venv\Scripts\python -m pytest
 ```
 
-The tests cover ticket isolation, verbatim owner forwarding on a writable turn, the fixed worktree and pull-request modes, app-server `thread/start` and `thread/resume`, read-only supplements from everyone else, plan-mode wording on a submitter's `新功能` refinement, bug text versus feature files, owner commands in a private chat, and private messages from anyone else being ignored. They do not call QQ, Codex, or GitHub. Git runs against temporary repositories.
+The tests cover ticket isolation, verbatim owner forwarding on a writable turn, read-only daily question sessions, the fixed worktree and pull-request modes, app-server `thread/start` and `thread/resume`, read-only supplements from everyone else, plan-mode wording on a submitter's `新功能` refinement, bug text versus feature files, owner commands in a private chat, and private messages from anyone else being ignored. They do not call QQ, Codex, or GitHub. Git runs against temporary repositories.

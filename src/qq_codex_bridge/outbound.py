@@ -41,7 +41,8 @@ def plan_sends(
         pieces.append(
             (
                 None,
-                delivery.file_name or f"ticket-{delivery.ticket_id or 0}.md",
+                delivery.file_name
+                or ("answer.md" if delivery.ticket_id is None else f"ticket-{delivery.ticket_id}.md"),
                 delivery.file_markdown.encode("utf-8"),
             )
         )

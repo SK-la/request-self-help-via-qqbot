@@ -2,8 +2,8 @@
 
 The service decides sandbox mode. A submitter's text stays read-only and is
 never copied into the Codex argument list. A reply from the configured owner
-on a ticket is forwarded verbatim on a writable turn. Other people cannot
-make that turn writable.
+on a ticket is forwarded verbatim on a writable turn. A question, including
+one from the owner, stays read-only and is not stored on a ticket.
 """
 
 from __future__ import annotations
@@ -16,11 +16,11 @@ from qq_codex_bridge.parse import (
     AmbiguousCommand,
     AppendCommand,
     ApproveCommand,
-    ChatCommand,
     CreateCommand,
     HelpCommand,
     InvalidCreate,
     ListCommand,
+    QuestionCommand,
     UnclearApproval,
     ViewCommand,
     WhoamiCommand,
@@ -29,10 +29,10 @@ from qq_codex_bridge.parse import (
     parse_command,
 )
 from qq_codex_bridge.policy import can_append, can_approve, can_view, is_owner, owner_is_configured
-from qq_codex_bridge.prompts import implement_prompt, owner_prompt, refine_prompt
+from qq_codex_bridge.prompts import implement_prompt, owner_prompt, question_prompt, refine_prompt
+from qq_codex_bridge.replies import FileReply, chunk_bug_text, format_codex_reply, format_question_reply, ticket_label
+from qq_codex_bridge.store import Store, local_day, utc_now
 from qq_codex_bridge.textutil import normalize_message
-from qq_codex_bridge.replies import FileReply, chunk_bug_text, format_codex_reply, ticket_label
-from qq_codex_bridge.store import Store, utc_now
 from qq_codex_bridge.worktree import WorkspaceBlocked, WorkspaceBusy, WorkspaceFailed
 
 _APPROVAL_EXAMPLES = (
@@ -47,6 +47,8 @@ _HELP = (
     "新开工单请写明类型和标题，例如：新功能 连打判定，改进 判定音效，或 bug 谱面偏移。\n"
     "新功能会只读细化，并按计划模式给出实现计划，不改代码。改进沿用原来的功能需求细化。\n"
     "原来的写法仍然有效，细化方式和改进相同：功能、功能需求、feature request、feature、feat、需求、fr。\n"
+    "不加指令，或用查询、咨询开头，是只读问答，用来查 wiki 和功能，不开工单。同一天共用一个会话。\n"
+    "带工单号的消息仍然进入那张工单。查询或咨询后面没写内容时，请补上问题。\n"
     "补充时必须带上工单号，例如 #12 补充复现步骤。没有工单号的群消息不会进入任何工单。\n"
     "同一个人可以有多张工单，只能用工单号区分。别人的工单不能补充。\n"
     "所有者在工单上的任何回复都会原样交给 Codex，这一轮可以改工作区，不要求固定口令。\n"
@@ -60,6 +62,8 @@ _HELP = (
 _PRIVATE_HELP = (
     "私聊不会新开工单。新工单请在群里 @ 我，例如：新功能 连打判定，改进 判定音效，或 bug 谱面偏移。\n"
     "新功能按计划模式只读细化。改进沿用原来的功能需求细化。原来的功能等写法仍然有效，细化方式和改进相同。\n"
+    "不加指令，或用查询、咨询开头，是只读问答，不开工单。同一天的问题和群里的问题共用一个会话。\n"
+    "新功能、改进、bug 在私聊仍然不会开单。\n"
     "查看：查看 #12。列表会列出所有群的工单。\n"
     "补充必须带上工单号，例如 #12 补充复现步骤。没有工单号的私聊不会写入任何工单。\n"
     "所有者在工单上的任何回复都会原样交给 Codex，这一轮可以改工作区，不要求固定口令。\n"
@@ -86,6 +90,12 @@ _FORWARDED = (
     "这一轮可以改工作区。若没有改动，不会提交，也不会开拉取请求。"
 )
 _MAX_ATTEMPTS = 3
+_QUESTION_ACK = (
+    "已收到，正在只读回答。没有写入任何工单。\n"
+    "同一天的问题共用一个只读会话，第二天换新会话。"
+)
+_QUESTION_EMPTY = "请在查询或咨询后面写下问题。例如：查询 连打判定怎么用。这不会开立工单。"
+_QUESTION_FAILED = "这次只读回答连续失败。恢复后可以再发一次问题，重新排队。"
 
 
 class CodexUnavailable(RuntimeError):
@@ -170,8 +180,8 @@ class Bridge:
         if isinstance(command, AmbiguousCommand):
             listed = "、".join(f"#{ticket_id}" for ticket_id in command.ticket_ids)
             return [self._say(message, f"这条消息同时点了 {listed}，没有写入任何工单。一次只写一个工单号。")]
-        if isinstance(command, ChatCommand):
-            return [self._chat(message)]
+        if isinstance(command, QuestionCommand):
+            return self._ask(message, command)
         return [self._say(message, _HELP)]
 
     def _handle_private(self, message: GroupMessage) -> list[Delivery]:
@@ -184,8 +194,10 @@ class Bridge:
             return []
         if not is_owner(message.sender_openid, self.owner_openid):
             return []
-        if isinstance(command, (CreateCommand, InvalidCreate, ChatCommand)):
+        if isinstance(command, (CreateCommand, InvalidCreate)):
             return [self._chat(message)]
+        if isinstance(command, QuestionCommand):
+            return self._ask(message, command)
         if isinstance(command, AppendCommand):
             return self._append(message, command)
         if isinstance(command, ApproveCommand):
@@ -253,14 +265,15 @@ class Bridge:
             )
             if previous == str(exc):
                 return Step([], 15)
+            label, ticket_id = _failure_target(job)
             return Step(
                 [
                     self._delivery(
                         job.group_openid,
                         job.source_msg_id,
                         job.received_at,
-                        f"#{job.ticket_id} {exc}",
-                        job.ticket_id,
+                        f"{label}{exc}".strip(),
+                        ticket_id,
                         channel=job.reply_channel,
                     )
                 ],
@@ -290,6 +303,10 @@ class Bridge:
             reply_text=final_message,
             implemented=implemented,
         )
+        if job.kind == "question":
+            return Step(self._question_deliveries(job, final_message), 0)
+        if job.ticket_id is None:
+            return self._fail_or_retry(job, "job has no ticket")
         ticket = self.store.get_ticket(job.ticket_id)
         if ticket is None:
             return Step([], 0)
@@ -373,6 +390,16 @@ class Bridge:
         )
 
     def _request_for(self, job: Job, cwd: str | None) -> CodexRequest:
+        if job.kind == "question":
+            return CodexRequest(
+                ticket_id=None,
+                mode="read-only",
+                session_id=self.store.question_session_id(job.question_day),
+                prompt=question_prompt(job.question_text, repo_url=self.repo_url),
+                cwd=cwd,
+            )
+        if job.ticket_id is None:
+            raise CodexFailed("job has no ticket")
         ticket = self.store.get_ticket(job.ticket_id)
         if ticket is None:
             raise CodexFailed(f"ticket #{job.ticket_id} disappeared")
@@ -415,14 +442,23 @@ class Bridge:
         if attempts < _MAX_ATTEMPTS:
             return Step([], 5)
         self.store.fail_job(job.id, error)
+        if job.kind == "question":
+            text = _QUESTION_FAILED
+            ticket_id = None
+        else:
+            text = (
+                f"#{job.ticket_id} Codex 连续失败，工单还在。"
+                f"恢复后可以再 @ 我并发送 #{job.ticket_id} 补充说明，重新排队。"
+            )
+            ticket_id = job.ticket_id
         return Step(
             [
                 self._delivery(
                     job.group_openid,
                     job.source_msg_id,
                     job.received_at,
-                    f"#{job.ticket_id} Codex 连续失败，工单还在。恢复后可以再 @ 我并发送 #{job.ticket_id} 补充说明，重新排队。",
-                    job.ticket_id,
+                    text,
+                    ticket_id,
                     channel=job.reply_channel,
                 )
             ],
@@ -589,14 +625,56 @@ class Bridge:
             lines.append(line)
         return self._say(message, "\n".join(lines))
 
-    def _chat(self, message: GroupMessage) -> Delivery:
-        if is_owner(message.sender_openid, self.owner_openid):
-            return self._say(
-                message,
-                "这是和机器人的单独对话，没有写入任何工单。\n"
-                "查看或进入工单请带上工单号，例如 #12。你在工单上的原话会交给 Codex。",
+    def _ask(self, message: GroupMessage, command: QuestionCommand) -> list[Delivery]:
+        if not command.text.strip():
+            return [self._say(message, _QUESTION_EMPTY)]
+        self.store.enqueue_question(
+            day=local_day(message.received_at),
+            text=command.text,
+            source_msg_id=message.message_id,
+            group_openid=self._reply_target(message),
+            received_at=message.received_at,
+            reply_channel=message.channel,
+        )
+        return [self._say(message, _QUESTION_ACK)]
+
+    def _question_deliveries(self, job: Job, final_message: str) -> list[Delivery]:
+        formatted = format_question_reply(
+            final_message,
+            day=job.question_day,
+            inline_max_chars=self.feature_inline_max_chars,
+        )
+        if isinstance(formatted, FileReply):
+            return [
+                Delivery(
+                    group_openid=job.group_openid,
+                    source_msg_id=job.source_msg_id,
+                    received_at=job.received_at,
+                    text=formatted.caption,
+                    file_name=formatted.filename,
+                    file_markdown=formatted.markdown,
+                    ticket_id=None,
+                    channel=job.reply_channel,
+                )
+            ]
+        return [
+            Delivery(
+                group_openid=job.group_openid,
+                source_msg_id=job.source_msg_id,
+                received_at=job.received_at,
+                text=formatted.text,
+                ticket_id=None,
+                channel=job.reply_channel,
             )
-        return self._say(message, _HELP)
+        ]
+
+    def _chat(self, message: GroupMessage) -> Delivery:
+        return self._say(
+            message,
+            "这是和机器人的单独对话，没有写入任何工单。\n"
+            "私聊里的新功能、改进、bug 不会开单。要问用法，直接写问题，或用查询、咨询开头。\n"
+            "查看或进入工单请带上工单号，例如 #12。你在工单上的原话会交给 Codex。",
+        )
 
     def _in_room(self, message: GroupMessage, ticket) -> bool:
         if ticket is None:
@@ -637,6 +715,12 @@ class Bridge:
             ticket_id=ticket_id,
             channel=channel if channel in {"group", "c2c"} else "group",
         )
+
+
+def _failure_target(job: Job) -> tuple[str, int | None]:
+    if job.kind == "question" or job.ticket_id is None:
+        return "", None
+    return f"#{job.ticket_id} ", job.ticket_id
 
 
 def _addresses_ticket(command: object) -> bool:
