@@ -44,9 +44,9 @@ _APPROVAL_EXAMPLES = (
     "批准 #12，在新工作树开pr"
 )
 _HELP = (
+    "格式：【指令 正文】（指令与正文之间用空格分隔）。\n"
     "新开工单请写明类型和标题，例如：新功能 连打判定，改进 判定音效，或 bug 谱面偏移。\n"
-    "新功能会只读细化，并按计划模式给出实现计划，不改代码。改进沿用原来的功能需求细化。\n"
-    "原来的写法仍然有效，细化方式和改进相同：功能、功能需求、feature request、feature、feat、需求、fr。\n"
+    "工单初次处理保持只读，不改代码。原来的功能写法仍然有效：功能、功能需求、feature request、feature、feat、需求、fr。\n"
     "不加指令，或用查询、咨询开头，是只读问答，用来查 wiki 和功能，不开工单。同一天共用一个会话。\n"
     "带工单号的消息仍然进入那张工单。查询或咨询后面没写内容时，请补上问题。\n"
     "补充时必须带上工单号，例如 #12 补充复现步骤。没有工单号的群消息不会进入任何工单。\n"
@@ -60,8 +60,9 @@ _HELP = (
     f"{_APPROVAL_EXAMPLES}"
 )
 _PRIVATE_HELP = (
+    "格式：【指令 正文】（指令与正文之间用空格分隔）。\n"
     "私聊不会新开工单。新工单请在群里 @ 我，例如：新功能 连打判定，改进 判定音效，或 bug 谱面偏移。\n"
-    "新功能按计划模式只读细化。改进沿用原来的功能需求细化。原来的功能等写法仍然有效，细化方式和改进相同。\n"
+    "工单初次处理保持只读，不改代码。原来的功能写法仍然有效。\n"
     "不加指令，或用查询、咨询开头，是只读问答，不开工单。同一天的问题和群里的问题共用一个会话。\n"
     "新功能、改进、bug 在私聊仍然不会开单。\n"
     "查看：查看 #12。列表会列出所有群的工单。\n"
@@ -484,11 +485,9 @@ class Bridge:
             received_at=message.received_at,
         )
         label = ticket_label(ticket.kind)
-        plan = "这次只读细化按计划模式给出实现计划。\n" if ticket.kind == "new_feature" else ""
         return self._say(
             message,
             f"已创建工单 #{ticket.id}（{label}：{ticket.topic}）。\n"
-            f"{plan}"
             f"补充请 @ 我并写上 #{ticket.id}。所有者回复这张工单时，原话会交给 Codex 判断要不要实现。",
         )
 
@@ -511,7 +510,7 @@ class Bridge:
             received_at=message.received_at,
             reply_channel=message.channel,
         )
-        return [self._say(message, f"已把这条说明记入 #{ticket.id}，正在只读细化。")]
+        return [self._say(message, f"已把这条说明记入 #{ticket.id}。")]
 
     def _approve(self, message: GroupMessage, command: ApproveCommand) -> list[Delivery]:
         if can_approve(message.sender_openid, self.owner_openid):

@@ -75,6 +75,7 @@ class ScriptedCodex:
         self.on_spawn = on_spawn
         self.projects = [] if projects is None else projects
         self.spawns: list[dict] = []
+        self.completed_threads: set[str] = set()
 
     def __call__(self, argv, **kwargs):
         record = {"argv": argv, "kwargs": kwargs, "requests": []}
@@ -115,6 +116,7 @@ class _ConnectedProcess:
     def __init__(self, server: ScriptedCodex, record: dict):
         self.server = server
         self.record = record
+        self.active_thread_id: str | None = None
         self.stdin = _StdinProxy(self)
         self.returncode = None
         read_fd, write_fd = os.pipe()
@@ -139,15 +141,25 @@ class _ConnectedProcess:
             self._send({"id": request_id, "result": {"data": self.server.projects, "nextCursor": None}})
         elif method == "thread/metadata/update":
             thread_id = message["params"]["threadId"]
+            if thread_id not in self.server.completed_threads:
+                self._send_missing_rollout(request_id, thread_id)
+                return
             project_id = message["params"].get("projectId")
             self._send({"id": request_id, "result": {"thread": {"id": thread_id, "projectId": project_id}}})
         elif method == "thread/name/set":
+            thread_id = message["params"]["threadId"]
+            if thread_id not in self.server.completed_threads:
+                self._send_missing_rollout(request_id, thread_id)
+                return
             self._send({"id": request_id, "result": {}})
         elif method == "thread/start":
             thread_id = self.server.thread_for(len(self.server.spawns) - 1)
+            self.active_thread_id = thread_id
             self._send({"id": request_id, "result": {"thread": {"id": thread_id}}})
         elif method == "thread/resume":
             thread_id = message["params"]["threadId"]
+            self.active_thread_id = thread_id
+            self.server.completed_threads.add(thread_id)
             self._send({"id": request_id, "result": {"thread": {"id": thread_id}}})
         elif method == "turn/start":
             self._send({"id": request_id, "result": {"turn": {"id": "turn-1", "status": "inProgress"}}})
@@ -164,6 +176,21 @@ class _ConnectedProcess:
                 }
             )
             self._send({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})
+            if self.active_thread_id:
+                self.server.completed_threads.add(self.active_thread_id)
+
+    def _send_missing_rollout(self, request_id: int, thread_id: str) -> None:
+        self._send(
+            {
+                "id": request_id,
+                "error": {
+                    "message": (
+                        "failed to read thread metadata: invalid thread-store request: "
+                        f"no rollout found for thread id {thread_id}"
+                    )
+                },
+            }
+        )
 
     def _send(self, message: dict) -> None:
         if self._out_write is None:

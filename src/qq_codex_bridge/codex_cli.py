@@ -8,8 +8,7 @@ sends ``sandboxPolicy`` for the same mode.
 
 The prompt is a JSON-RPC parameter on stdin. It is not a process argument.
 ``--worktree`` is never passed. ``features.worktrees=false`` is still set for
-builds that honor the override. Plan mode stays in the refine prompt: current
-app-server has no stable plan-mode switch this bridge turns on.
+builds that honor the override.
 
 An existing ``codex exec`` session stays ``source=exec`` when resumed. This
 module does not rewrite Codex's session database.
@@ -18,6 +17,7 @@ module does not rewrite Codex's session database.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import re
@@ -36,6 +36,7 @@ _PROJECT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _PROVIDER_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CLIENT_NAME = "qq_codex_bridge"
+log = logging.getLogger(__name__)
 
 
 def redact(text: str, secrets: list[str]) -> str:
@@ -355,25 +356,7 @@ def _exchange(
     session_id = _thread_id(started) or request.session_id
     if not session_id:
         raise CodexFailed("codex did not return a session id")
-    if project_id:
-        _request(
-            proc,
-            reader,
-            deadline,
-            ids,
-            "thread/metadata/update",
-            {"threadId": session_id, "projectId": project_id},
-        )
     thread_name = " ".join(request.thread_name.split())
-    if thread_name:
-        _request(
-            proc,
-            reader,
-            deadline,
-            ids,
-            "thread/name/set",
-            {"threadId": session_id, "name": thread_name[:120]},
-        )
     turn_id = ids.next()
     _send(
         proc,
@@ -404,6 +387,30 @@ def _exchange(
     status = _turn_status(completed)
     if status != "completed":
         raise CodexFailed(_turn_error(completed))
+    if project_id:
+        try:
+            _request(
+                proc,
+                reader,
+                deadline,
+                ids,
+                "thread/metadata/update",
+                {"threadId": session_id, "projectId": project_id},
+            )
+        except CodexFailed as exc:
+            log.warning("could not assign Codex thread to project (%s)", type(exc).__name__)
+    if thread_name:
+        try:
+            _request(
+                proc,
+                reader,
+                deadline,
+                ids,
+                "thread/name/set",
+                {"threadId": session_id, "name": thread_name[:120]},
+            )
+        except CodexFailed as exc:
+            log.warning("could not set Codex thread name (%s)", type(exc).__name__)
     return final, session_id
 
 

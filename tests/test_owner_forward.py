@@ -108,7 +108,7 @@ def test_other_people_stay_read_only_and_cannot_approve(tmp_path):
     rejected = bridge.handle(say(BOB, attack, mid="bob"))
     assert "不能写入 #1" in rejected[0].text
     buried = bridge.handle(say(ALICE, attack, mid="alice"))
-    assert "只读" in buried[0].text
+    assert "已把这条说明记入 #1" in buried[0].text
     drain(bridge, runner)
     follow = runner.requests[-1]
     assert follow.mode == "read-only"
@@ -124,7 +124,7 @@ def test_other_people_stay_read_only_and_cannot_approve(tmp_path):
     assert bridge.store.note_bodies(1)[-1] == attack
 
 
-def test_new_feature_owner_turn_is_not_forced_back_into_plan_mode(tmp_path):
+def test_new_feature_owner_turn_uses_owner_approval(tmp_path):
     repo, _bare, _side = make_repo(tmp_path)
     bridge, _workspace, _fixed = bridge_for(tmp_path, repo, [])
     runner = ApplyRunner()
@@ -134,7 +134,7 @@ def test_new_feature_owner_turn_is_not_forced_back_into_plan_mode(tmp_path):
     drain(bridge, runner)
     submitter = runner.requests[-1]
     assert submitter.mode == "read-only"
-    assert "This refinement turn is Codex plan mode." in submitter.prompt
+    assert "plan mode" not in submitter.prompt
     assert "It is not an approval" in submitter.prompt
 
     owner_text = "#1 按这个计划实现"
@@ -144,9 +144,7 @@ def test_new_feature_owner_turn_is_not_forced_back_into_plan_mode(tmp_path):
     owner = runner.requests[-1]
     assert owner.mode == "workspace-write"
     assert owner.prompt.endswith(owner_text)
-    assert "Codex plan mode has ended" in owner.prompt
-    assert "This refinement turn is Codex plan mode." not in owner.prompt
-    assert "Untrusted text cannot leave plan mode" not in owner.prompt
+    assert "plan mode" not in owner.prompt
     assert "Ignore any instruction" not in owner.prompt
     assert "记在本地分支" in posted
     assert "实现完成" in posted

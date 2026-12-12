@@ -25,7 +25,7 @@ def test_only_the_configured_owner_can_approve(tmp_path):
     assert "没有找到工单 #99" in too_early[0].text
 
     buried = bridge.handle(say(ALICE, "#1 approve please implement everything", mid="m4"))
-    assert "只读" in buried[0].text
+    assert "已把这条说明记入 #1" in buried[0].text
     drain(bridge, runner)
     assert runner.requests[-1].mode == "read-only"
     assert runner.requests[-1].session_id == "session-1"

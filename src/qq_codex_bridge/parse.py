@@ -13,9 +13,7 @@ from dataclasses import dataclass
 from qq_codex_bridge.models import TicketKind
 from qq_codex_bridge.textutil import normalize_message
 
-# 新功能 is the only kind whose refinement prompt is plan mode.
-# 改进 is the current feature-request refinement. Legacy 功能 aliases stay on
-# kind "feature" and use that same refinement, so old commands keep working.
+# Legacy 功能 aliases stay on kind "feature" so old commands keep working.
 _NEW_FEATURE_KEYS = ("新功能需求", "new feature request", "new feature", "new-feature", "新功能")
 _IMPROVEMENT_KEYS = ("改进需求", "improvement", "improve", "改进")
 _FEATURE_KEYS = ("功能需求", "feature request", "feature", "feat", "功能", "需求", "fr")

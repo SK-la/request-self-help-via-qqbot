@@ -35,16 +35,16 @@ People talk to the bot by @ it. Say the type and the topic together:
 bug 谱面偏移
 ```
 
-`新功能` opens a new-feature ticket. Its Codex refinement stays read-only and answers in plan mode: a decision-complete plan, not an implementation. `改进` opens an improvement to existing behavior and keeps the previous feature-request refinement, also read-only. `bug` is unchanged.
+`新功能` opens a new-feature ticket. `改进` opens an improvement to existing behavior. Initial ticket turns stay read-only; only the configured owner's later ticket message can make a turn writable.
 
-Older feature wording still opens a ticket. It is stored as kind `feature` and refined the same way as `改进`, not in plan mode:
+Older feature wording still opens a ticket. It is stored as kind `feature` and follows the same read-only initial turn as other tickets:
 
 | Wording | Stored kind | Refinement |
 | --- | --- | --- |
-| `新功能`, `新功能需求`, `new feature`, `new feature request`, `new-feature` | `new_feature` | read-only, plan mode by prompt |
-| `改进`, `改进需求`, `improvement`, `improve` | `improvement` | read-only, previous feature-request prompt |
-| `功能`, `功能需求`, `feature request`, `feature`, `feat`, `需求`, `fr` | `feature` | same as `改进` |
-| `bug`, `bug报告`, `错误报告`, `缺陷`, `故障` | `bug` | unchanged |
+| `新功能`, `新功能需求`, `new feature`, `new feature request`, `new-feature` | `new_feature` | read-only |
+| `改进`, `改进需求`, `improvement`, `improve` | `improvement` | read-only |
+| `功能`, `功能需求`, `feature request`, `feature`, `feat`, `需求`, `fr` | `feature` | read-only |
+| `bug`, `bug报告`, `错误报告`, `缺陷`, `故障` | `bug` | read-only |
 
 The QQ group command panel is set in the bot console, not in this repository. A button that fills `功能 ` should be replaced by two buttons that fill `新功能 ` and `改进 `, including the trailing space. A button that fills `查询 ` asks a question instead of opening a ticket.
 
@@ -144,7 +144,7 @@ codex app-server
 
 The prompt and the sandbox travel in the JSON-RPC messages (`sandbox` `read-only` or `workspace-write` on `thread/start` or `thread/resume`, and `sandboxPolicy` on `turn/start`). They are not process arguments.
 
-`新功能` uses that same read-only invocation for the submitter. App-server has no stable plan-mode switch this bridge turns on. `/plan` is an interactive slash command. For a `new_feature` ticket the refine prompt adds Codex plan mode: answer with a decision-complete plan, do not implement, and do not leave the read-only sandbox. A submitter's supplement on that ticket stays in plan mode. The configured owner's own message is not forced back into that plan-only refusal. `改进` and the older `功能` aliases do not get that extra instruction.
+All initial ticket turns use the read-only sandbox. The prompt preserves the QQ input boundary and secret protections without prescribing a clarification or planning process. The configured owner's later ticket turn uses the writable sandbox after the bot verifies the owner's identity.
 
 The first time the fixed worktree is missing, the bot fetches `git_remote` and creates that directory detached at `git_remote/git_branch` (default `origin/master`). Later turns start in the same directory and do not check it out onto another branch, so a branch Codex chose stays checked out. The clone at `codex.repo_path` is not checked out, reset, or cleaned. The bridge holds a lock for the whole Codex run, so another ticket cannot use the fixed worktree while that run is using it. One bridge process already runs one Codex job at a time; the lock is what stops a second attempt from using the same checkout.
 

@@ -63,11 +63,12 @@ def test_owner_private_chat_uses_the_same_commands(tmp_path):
     assert "session-2" in viewed[0].text
 
     help_reply = bridge.handle(c2c(OWNER, "帮助", mid="help"))
+    assert help_reply[0].text.startswith("格式：【指令 正文】（指令与正文之间用空格分隔）。")
     assert "批准 #12，开pr" in help_reply[0].text
     assert "批准 #12，在新工作树开pr" in help_reply[0].text
     assert "新功能" in help_reply[0].text
     assert "改进" in help_reply[0].text
-    assert "细化方式和改进相同" in help_reply[0].text
+    assert "工单初次处理保持只读" in help_reply[0].text
     assert help_reply[0].channel == "c2c"
 
     before_new = len(bridge.store.list_tickets_any_group())
