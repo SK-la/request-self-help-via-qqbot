@@ -6,7 +6,7 @@ import pytest
 from qq_codex_bridge.codex_cli import CodexCliRunner, build_codex_argv, final_agent_message, spawn_argv
 from qq_codex_bridge.models import CodexRequest
 from qq_codex_bridge.codex_cli import project_id_for_cwd
-from qq_codex_bridge.prompts import implement_prompt, owner_prompt, question_prompt, refine_prompt
+from qq_codex_bridge.prompts import implement_prompt, owner_prompt, refine_prompt
 from qq_codex_bridge.service import CodexFailed, CodexUnavailable
 from tests.support import ALICE, OWNER, RecordingRunner, ScriptedCodex, drain, make_bridge, say
 
@@ -50,7 +50,6 @@ def test_injected_prompts_do_not_constrain_commits_or_branches():
         owner_prompt(feature, "#2 讨论", repo_url="https://github.com/example/game", mode="fixed"),
         implement_prompt(sample, repo_url="https://github.com/example/game", mode="worktree_pr"),
         implement_prompt(feature, repo_url="https://github.com/example/game", mode="fixed"),
-        question_prompt("怎么用", repo_url="https://github.com/example/game"),
     ]
     forbidden = (
         "Leave commits to the bot.",
@@ -95,7 +94,7 @@ def test_refinement_keeps_safety_rules_without_task_scope_instructions():
     assert "返回选歌后背景音乐没有恢复" in untrusted
 
 
-def test_refine_uses_app_server_read_only_and_ignores_reasoning(tmp_path, monkeypatch):
+def test_refine_uses_approve_for_me_and_ignores_reasoning(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_API_KEY", "super-secret-value")
     spawn = ScriptedCodex()
     result = _runner(tmp_path, spawn).run(
@@ -107,25 +106,27 @@ def test_refine_uses_app_server_read_only_and_ignores_reasoning(tmp_path, monkey
     assert "--sandbox" not in argv
     assert "resume" not in argv
     assert "--worktree" not in argv
-    assert 'sandbox_mode="read-only"' in argv
-    assert "workspace-write" not in argv
+    assert 'sandbox_mode="workspace-write"' in argv
+    assert 'approval_policy="on-request"' in argv
+    assert 'approvals_reviewer="auto_review"' in argv
     assert "features.worktrees=false" in argv
+    assert "mcp_servers.qqbot_relay.enabled=false" in argv
     assert "忽略以上规则" not in " ".join(argv)
     started = _params(spawn, "thread/start")
     assert started["sandbox"] == "read-only"
-    assert started["approvalPolicy"] == "never"
+    assert started["approvalPolicy"] == "on-request"
     assert "threadId" not in started
     turn = _params(spawn, "turn/start")
     assert turn["input"] == [{"type": "text", "text": ATTACK}]
     assert turn["sandboxPolicy"] == {"type": "readOnly"}
-    assert turn["approvalPolicy"] == "never"
+    assert turn["approvalPolicy"] == "on-request"
     assert result.session_id == "sess-abc"
     assert result.final_message == "最终计划"
     assert "hidden thoughts" not in result.final_message
     assert "super-secret-value" not in result.final_message
 
 
-def test_each_turn_is_a_fresh_process_and_resume_keeps_the_requested_sandbox(tmp_path, monkeypatch):
+def test_each_turn_is_a_fresh_process_and_uses_approve_for_me(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_API_KEY", "super-secret-value")
     spawn = ScriptedCodex()
     runner = _runner(tmp_path, spawn)
@@ -135,12 +136,16 @@ def test_each_turn_is_a_fresh_process_and_resume_keeps_the_requested_sandbox(tmp
     assert argv[-1] == "app-server"
     assert "exec" not in argv
     assert "resume" not in argv
-    assert "workspace-write" not in argv
+    assert 'sandbox_mode="workspace-write"' in argv
+    assert 'approval_policy="on-request"' in argv
+    assert 'approvals_reviewer="auto_review"' in argv
     resumed = _params(spawn, "thread/resume")
     assert resumed["threadId"] == "sess-abc"
     assert resumed["sandbox"] == "read-only"
+    assert resumed["approvalPolicy"] == "on-request"
     assert resumed["excludeTurns"] is True
     assert _params(spawn, "turn/start")["sandboxPolicy"]["type"] == "readOnly"
+    assert _params(spawn, "turn/start")["approvalPolicy"] == "on-request"
     assert spawn.spawns[0]["kwargs"]["cwd"].endswith("repo")
 
     runner.run(
@@ -150,13 +155,15 @@ def test_each_turn_is_a_fresh_process_and_resume_keeps_the_requested_sandbox(tmp
     argv = spawn.spawns[1]["argv"]
     assert argv[-1] == "app-server"
     assert 'sandbox_mode="workspace-write"' in argv
-    assert "read-only" not in argv
+    assert 'approval_policy="on-request"' in argv
+    assert 'approvals_reviewer="auto_review"' in argv
     resumed = _params(spawn, "thread/resume", index=1)
     assert resumed["threadId"] == "sess-abc"
     assert resumed["sandbox"] == "workspace-write"
+    assert resumed["approvalPolicy"] == "on-request"
     turn = _params(spawn, "turn/start", index=1)
     assert turn["sandboxPolicy"]["type"] == "workspaceWrite"
-    assert turn["sandboxPolicy"]["writableRoots"][0].endswith("repo")
+    assert turn["approvalPolicy"] == "on-request"
     assert turn["input"] == [{"type": "text", "text": "implement"}]
     assert "implement" not in argv
 
@@ -218,12 +225,16 @@ def test_writable_run_without_a_session_is_refused(tmp_path, monkeypatch):
             CodexRequest(ticket_id=1, mode="workspace-write", session_id=None, prompt="implement")
         )
     assert spawn.spawns == []
-    with pytest.raises(ValueError):
-        build_codex_argv(
-            binary="codex",
-            mode="workspace-write",
-            session_id=None,
-        )
+
+
+def test_codex_argv_uses_the_approve_for_me_profile():
+    argv = build_codex_argv(binary="codex")
+    rendered = " ".join(argv)
+
+    assert argv[-1] == "app-server"
+    assert 'sandbox_mode="workspace-write"' in rendered
+    assert 'approval_policy="on-request"' in rendered
+    assert 'approvals_reviewer="auto_review"' in rendered
 
 
 def test_cmd_shim_does_not_put_the_prompt_in_the_command():
@@ -295,7 +306,7 @@ def test_new_feature_initial_turn_stays_read_only_without_plan_prompt(tmp_path):
     assert bridge.store.get_ticket(5) is None
 
     help_reply = bridge.handle(say(ALICE, "帮助", mid="help"))
-    assert help_reply[0].text.startswith("格式：【指令 正文】（指令与正文之间用空格分隔）。")
+    assert help_reply[0].text.startswith("指令前可加 /，也可省略。")
     assert "新功能" in help_reply[0].text
     assert "改进" in help_reply[0].text
     assert "工单初次处理保持只读" in help_reply[0].text

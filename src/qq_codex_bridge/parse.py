@@ -1,8 +1,8 @@
-"""Turn one group message into a command.
+"""Turn one group message into a command or a read-only conversation.
 
 Routing never uses "the sender's latest ticket". A message enters an existing
-ticket only when that message names the ticket id. A message with no command,
-or one that starts with 查询 or 咨询 and does not name a ticket, is a question.
+ticket only when that message names the ticket id. One leading slash is optional
+for commands. A message with no recognized command is a read-only conversation.
 """
 
 from __future__ import annotations
@@ -221,6 +221,9 @@ def owner_text_requests_work(text: str) -> bool:
 
 def parse_command(text: str) -> Command:
     message = normalize_message(text)
+    slash_command = message.startswith("/")
+    if slash_command:
+        message = message[1:].lstrip()
     if not message:
         return HelpCommand()
 
@@ -251,6 +254,8 @@ def parse_command(text: str) -> Command:
     question = _question_body(message)
     if question is not None:
         return QuestionCommand(text=question)
+    if slash_command:
+        return HelpCommand()
     return QuestionCommand(text=message)
 
 

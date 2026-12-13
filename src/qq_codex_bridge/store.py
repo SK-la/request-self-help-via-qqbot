@@ -11,7 +11,7 @@ import threading
 from datetime import datetime, tzinfo, timezone
 from pathlib import Path
 
-from qq_codex_bridge.models import Job, Note, Ticket, TicketKind
+from qq_codex_bridge.models import Job, Note, RelayMessage, Ticket, TicketKind
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tickets (
@@ -76,8 +76,24 @@ CREATE TABLE IF NOT EXISTS gateway_cursor (
     session_id TEXT,
     seq INTEGER
 );
+CREATE TABLE IF NOT EXISTS relay_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    ticket_id INTEGER,
+    question_day TEXT NOT NULL DEFAULT '',
+    group_openid TEXT NOT NULL,
+    reply_channel TEXT NOT NULL DEFAULT 'group',
+    text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (ticket_id) REFERENCES tickets(id)
+);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
 CREATE INDEX IF NOT EXISTS idx_notes_ticket ON notes(ticket_id, id);
+CREATE INDEX IF NOT EXISTS idx_relay_outbox_status ON relay_outbox(status, id);
 """
 
 
@@ -119,6 +135,10 @@ def _parse_iso(value: str) -> datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
+
+
+class RelayTargetError(ValueError):
+    """A Codex session could not be safely mapped to a bot destination."""
 
 
 class Store:
@@ -293,6 +313,142 @@ class Store:
             if session_id is None or not str(session_id):
                 return None
             return str(session_id)
+
+    def enqueue_relay(
+        self,
+        *,
+        session_id: str,
+        text: str,
+        ticket_id: int | None,
+    ) -> RelayMessage:
+        body = text.strip()
+        if not body:
+            raise RelayTargetError("转发内容不能为空。")
+        if len(body) > 50000:
+            raise RelayTargetError("转发内容超过 50000 个字符，请先整理后再发送。")
+
+        with self._lock:
+            question_day = ""
+            if ticket_id is not None:
+                target = self._conn.execute(
+                    """
+                    SELECT group_openid FROM tickets
+                    WHERE id = ? AND codex_session_id = ?
+                    """,
+                    (ticket_id, session_id),
+                ).fetchone()
+                if target is None:
+                    raise RelayTargetError(f"工单 #{ticket_id} 不属于当前 Codex 会话，未转发。")
+                group_openid = str(target["group_openid"])
+                channel = "group"
+            else:
+                ticket = self._conn.execute(
+                    "SELECT id FROM tickets WHERE codex_session_id = ? LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                if ticket is not None:
+                    raise RelayTargetError(f"当前是工单会话，请指定工单号 #{ticket['id']}。")
+                target = self._conn.execute(
+                    """
+                    SELECT j.group_openid, j.reply_channel, j.question_day
+                    FROM question_days AS d
+                    JOIN jobs AS j ON j.question_day = d.day
+                    WHERE d.codex_session_id = ? AND j.kind = 'question'
+                    ORDER BY j.id DESC
+                    LIMIT 1
+                    """,
+                    (session_id,),
+                ).fetchone()
+                if target is None:
+                    raise RelayTargetError("当前 Codex 会话没有对应的 bot 问题，未转发。")
+                group_openid = str(target["group_openid"])
+                channel = str(target["reply_channel"] or "group")
+                question_day = str(target["question_day"] or "")
+
+            now = _iso(utc_now())
+            cursor = self._conn.execute(
+                """
+                INSERT INTO relay_outbox(
+                    session_id, ticket_id, question_day, group_openid,
+                    reply_channel, text, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (session_id, ticket_id, question_day, group_openid, channel, body, now, now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM relay_outbox WHERE id = ?",
+                (cursor.lastrowid,),
+            ).fetchone()
+            assert row is not None
+            return self._relay_from_row(row)
+
+    def claim_next_relay(self) -> RelayMessage | None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT * FROM relay_outbox WHERE status = 'pending' ORDER BY id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                self._conn.execute("COMMIT")
+                return None
+            now = _iso(utc_now())
+            self._conn.execute(
+                "UPDATE relay_outbox SET status = 'sending', updated_at = ? WHERE id = ?",
+                (now, row["id"]),
+            )
+            self._conn.execute("COMMIT")
+            claimed = self._conn.execute(
+                "SELECT * FROM relay_outbox WHERE id = ?",
+                (row["id"],),
+            ).fetchone()
+            assert claimed is not None
+            return self._relay_from_row(claimed)
+
+    def complete_relay(self, relay_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE relay_outbox
+                SET status = 'sent', last_error = '', updated_at = ?
+                WHERE id = ?
+                """,
+                (_iso(utc_now()), relay_id),
+            )
+            self._conn.commit()
+
+    def retry_relay(self, relay_id: int, error: str, *, max_attempts: int = 3) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT attempts FROM relay_outbox WHERE id = ?",
+                (relay_id,),
+            ).fetchone()
+            if row is None:
+                return 0
+            attempts = int(row["attempts"]) + 1
+            status = "pending" if attempts < max_attempts else "failed"
+            self._conn.execute(
+                """
+                UPDATE relay_outbox
+                SET status = ?, attempts = ?, last_error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, attempts, error[:200], _iso(utc_now()), relay_id),
+            )
+            self._conn.commit()
+            return attempts
+
+    def recover_relays(self) -> int:
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                UPDATE relay_outbox SET status = 'pending', updated_at = ?
+                WHERE status = 'sending'
+                """,
+                (_iso(utc_now()),),
+            )
+            self._conn.commit()
+            return cursor.rowcount
 
     def codex_session_ids(self) -> list[str]:
         """Session ids this bridge stored. Used to assign them to a Codex project."""
@@ -781,6 +937,19 @@ class Store:
             idle_status=_text_column(row, "idle_status"),
             question_day=_text_column(row, "question_day"),
             question_text=_text_column(row, "question_text"),
+        )
+
+    def _relay_from_row(self, row: sqlite3.Row) -> RelayMessage:
+        return RelayMessage(
+            id=int(row["id"]),
+            session_id=str(row["session_id"]),
+            group_openid=str(row["group_openid"]),
+            channel=str(row["reply_channel"] or "group"),
+            ticket_id=None if row["ticket_id"] is None else int(row["ticket_id"]),
+            question_day=_text_column(row, "question_day"),
+            text=str(row["text"]),
+            received_at=_parse_iso(str(row["created_at"])),
+            attempts=int(row["attempts"]),
         )
 
     def _migrate(self) -> None:

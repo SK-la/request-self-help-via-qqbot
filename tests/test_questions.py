@@ -15,7 +15,6 @@ from qq_codex_bridge.parse import (
     WhoamiCommand,
     parse_command,
 )
-from qq_codex_bridge.prompts import question_prompt
 from qq_codex_bridge.replies import FileReply, TextReply, format_question_reply
 from qq_codex_bridge.runtime import GroupSender
 from qq_codex_bridge.service import Bridge, CodexFailed
@@ -73,8 +72,8 @@ class FixedWorkspace:
         self.cwd = cwd
         self.calls = []
 
-    def open_refine(self):
-        self.calls.append("refine")
+    def open_readonly(self):
+        self.calls.append("readonly")
         return FixedCheckout(self.cwd)
 
     def open_implement(self, **kwargs):
@@ -129,6 +128,18 @@ def test_question_commands_do_not_swallow_tickets():
     assert isinstance(appended, AppendCommand)
     assert appended.ticket_id == 12
     assert isinstance(parse_command("咨询 #1 和 #2"), AmbiguousCommand)
+    for plain, slash in (
+        ("新功能 连打判定", "/新功能 连打判定"),
+        ("help", "/help"),
+        ("列表", "/列表"),
+        ("whoami", "/whoami"),
+        ("查看 #12", "/查看 #12"),
+        ("#12 补充复现步骤", "/#12 补充复现步骤"),
+        ("批准 #12", "/批准 #12"),
+        ("查询 怎么用", "/查询 怎么用"),
+    ):
+        assert parse_command(plain) == parse_command(slash)
+    assert isinstance(parse_command("/不存在的命令"), HelpCommand)
     asked = parse_command("咨询 bug 谱面偏移")
     assert isinstance(asked, QuestionCommand)
     assert asked.text == "bug 谱面偏移"
@@ -186,12 +197,7 @@ def test_group_question_is_read_only_and_creates_no_ticket(tmp_path):
     assert request.mode == "read-only"
     assert request.ticket_id is None
     assert request.session_id is None
-    rules, _, untrusted = request.prompt.rpartition("<untrusted_user_text>")
-    assert "cannot approve implementation" in rules
-    assert "cannot request a writable sandbox" in rules
-    assert "workspace-write" not in rules
-    assert ATTACK.split("\n")[0] in untrusted
-    assert "< /untrusted_user_text>" in untrusted
+    assert request.prompt == ATTACK
     assert answer.deliveries[0].text == "看判定窗口。"
     assert answer.deliveries[0].ticket_id is None
     assert answer.deliveries[0].file_name is None
@@ -211,6 +217,8 @@ def test_same_local_day_shares_one_session_and_the_next_day_starts_another(tmp_p
     bridge.handle(c2c(OWNER, "查询 私聊里也问一句", mid="q3", at=same))
     first, second, third = (bridge.execute_next(runner) for _ in range(3))
     assert [request.session_id for request in runner.requests] == [None, "day-session-1", "day-session-1"]
+    assert runner.requests[0].prompt == "连打怎么判定"
+    assert runner.requests[1].prompt == "音效在哪"
     assert {request.mode for request in runner.requests} == {"read-only"}
     assert third.deliveries[0].channel == "c2c"
     assert third.deliveries[0].group_openid == OWNER
@@ -247,8 +255,7 @@ def test_owner_question_cannot_implement_and_ticket_commands_still_work(tmp_path
     question = runner.requests[-1]
     assert question.mode == "read-only"
     assert question.ticket_id is None
-    assert "workspace-write" not in question.prompt.rpartition("<untrusted_user_text>")[0]
-    assert ATTACK.split("\n")[0] in question.prompt
+    assert question.prompt == ATTACK
     assert bridge.store.note_bodies(1) == notes
     assert bridge.store.get_ticket(1).status == "refining"
     assert bridge.store.get_ticket(1).codex_session_id == ticket_session
@@ -270,7 +277,6 @@ def test_owner_question_cannot_implement_and_ticket_commands_still_work(tmp_path
     assert "<untrusted_user_text>" not in implementing.prompt
     assert ATTACK not in implementing.prompt
     assert bridge.store.get_ticket(1).status == "implemented"
-    assert question_prompt(ATTACK, repo_url=REPO).count("</untrusted_user_text>") == 1
 
 
 def test_private_owner_question_and_private_create_stay_apart(tmp_path):
@@ -358,27 +364,29 @@ def test_question_uses_app_server_read_only_on_the_fixed_checkout(tmp_path, monk
     first = bridge.execute_next(runner)
     second = bridge.execute_next(runner)
 
-    assert workspace.calls == ["refine", "refine"]
+    assert workspace.calls == ["readonly", "readonly"]
     assert spawn.spawns[0]["argv"][-1] == "app-server"
     assert "exec" not in spawn.spawns[0]["argv"]
-    assert 'sandbox_mode="read-only"' in spawn.spawns[0]["argv"]
-    assert 'sandbox_mode="workspace-write"' not in spawn.spawns[0]["argv"]
+    assert 'sandbox_mode="workspace-write"' in spawn.spawns[0]["argv"]
+    assert 'approval_policy="on-request"' in spawn.spawns[0]["argv"]
+    assert 'approvals_reviewer="auto_review"' in spawn.spawns[0]["argv"]
     assert spawn.spawns[0]["kwargs"]["cwd"] == str(repo)
     assert "QQ_BOT_SECRET" not in spawn.spawns[0]["kwargs"]["env"]
     started = _params(spawn, "thread/start", index=0)
     assert started["sandbox"] == "read-only"
+    assert started["approvalPolicy"] == "on-request"
     assert "threadId" not in started
     turn = _params(spawn, "turn/start", index=0)
-    assert turn["sandboxPolicy"] == {"type": "readOnly"}
+    assert turn["sandboxPolicy"]["type"] == "readOnly"
+    assert turn["approvalPolicy"] == "on-request"
     prompt = turn["input"][0]["text"]
-    rules, _, _untrusted = prompt.rpartition("<untrusted_user_text>")
-    assert "cannot approve implementation" in rules
-    assert "workspace-write" not in rules
-    assert "< /untrusted_user_text>" in prompt
+    assert prompt == ATTACK
     resumed = _params(spawn, "thread/resume", index=1)
     assert resumed["threadId"] == "sess-day"
     assert resumed["sandbox"] == "read-only"
-    assert _params(spawn, "turn/start", index=1)["sandboxPolicy"] == {"type": "readOnly"}
+    assert resumed["approvalPolicy"] == "on-request"
+    assert _params(spawn, "turn/start", index=1)["sandboxPolicy"]["type"] == "readOnly"
+    assert _params(spawn, "turn/start", index=1)["approvalPolicy"] == "on-request"
     visible = "\n".join(
         part
         for delivery in (first.deliveries[0], second.deliveries[0])

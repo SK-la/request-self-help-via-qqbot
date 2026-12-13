@@ -74,6 +74,19 @@ class Job:
 
 
 @dataclass(frozen=True)
+class RelayMessage:
+    id: int
+    session_id: str
+    group_openid: str
+    channel: str
+    ticket_id: int | None
+    question_day: str
+    text: str
+    received_at: datetime
+    attempts: int
+
+
+@dataclass(frozen=True)
 class Delivery:
     """A reply in a group or a private chat.
 

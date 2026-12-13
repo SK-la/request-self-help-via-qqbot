@@ -15,8 +15,8 @@ Anyone can run it. The QQ bot credentials, the owner's QQ identity, the groups, 
 | Owner | `qq.owner_openid` | Your own user openid, from a private-chat `whoami` |
 | Groups | `qq.group_openids` | Empty accepts every group the bot is in. Or list your own group openids |
 | Codex key | environment variable named by `codex.api_key_env` (default `CODEX_API_KEY`) | Third-party API key already used by Codex. The bot only checks that the variable is set |
-| Codex repo | `codex.repo_path` and `codex.repo_url` | A local clone and its URL. The example path `C:\src\Ez2Lazer` is a sample, not a required location |
-| Fixed worktree | `codex.fixed_worktree_path` | The directory every session starts in. Empty uses `<repo folder>-bridge` next to the clone. It must sit outside the clone. The bridge does not check that directory back to a branch |
+| Codex repo | `codex.repo_path` and `codex.repo_url` | The local Git checkout used by question/refinement sessions and as the base for worktrees |
+| Fixed worktree | `codex.fixed_worktree_path` | Owner-approved implementation jobs use this worktree. Empty uses `<repo folder>-bridge` next to the checkout. It must sit outside the main checkout |
 | Remote branch | `codex.git_remote` and `codex.git_branch` | Used when the fixed worktree is first created, and as the base of a pull request. Defaults are `origin` and `master` |
 | Codex project | `codex.project_id` | Optional app-server project id. Empty asks `project/list` for the project whose roots contain the session directory. This is not a filesystem path |
 | Ticket worktrees | `codex.ticket_worktree_parent` | Used only when the configured owner's text includes `在新工作树开pr`. Empty uses `qq-codex-bridge-tickets` next to the fixed worktree |
@@ -62,7 +62,7 @@ The bot answers with a new ticket id, such as `#12`, when the message opens a ti
 
 Only the submitter can append. Anyone else is rejected. The configured owner can view any ticket and can reply on any ticket. If the owner @ the bot without a ticket id, that is the read-only question above. It is not written into someone else's ticket.
 
-Any reply from the configured owner's openid that names one ticket is forwarded to Codex verbatim. The bot does not wrap that text as untrusted input, does not say it is not an approval, and does not tell Codex to ignore a request to implement. That turn uses a writable sandbox. Codex decides from the owner's words whether to implement. If the owner is only discussing, Codex can answer without changing files. A submitter's supplement stays read-only. Their text cannot approve implementation or make the turn writable. Only the configured owner's QQ identity gets the writable turn.
+Any reply from the configured owner's openid that names one ticket is forwarded to Codex verbatim. The bot does not wrap that text as untrusted input, does not say it is not an approval, and does not tell Codex to ignore a request to implement. Codex decides from the owner's words whether to implement. If the owner is only discussing, Codex can answer without changing files. Submitter messages cannot approve implementation; the prompt asks Codex to treat them as read-only analysis. Only the configured owner's QQ identity can start an implementation turn. All bot-created sessions use the Codex `帮我审批` profile: workspace-write permissions with on-request approvals reviewed by Codex.
 
 The owner's words also choose where a real change is published. The verb can come before or after the ticket id. `实施`, `开始实施`, `批准`, `执行`, `approve`, and `implement` are examples, not a required phrase:
 
@@ -132,25 +132,25 @@ Each ticket has its own Codex session. The bot never resumes "the latest" ticket
 
 Questions are the exception that is not a ticket. Every question accepted on the same local day shares one session, across groups and the owner's private chat. The day's thread therefore contains those questions together. Each reply is still sent only to the chat that asked. The day is the calendar date in the timezone of the PC running the bridge, taken from the message time when the bridge accepts the question. The next local date starts another session. A question that waits while the PC is off keeps the day it was accepted on. The session id is stored for that date. It is not stored on a ticket, and the question text is not written into a ticket.
 
-That daily session uses the same `codex app-server` calls as a ticket. The first question of the day is `thread/start`, which records source `vscode`, so the session appears in Codex Desktop. A later question that day starts a new app-server process and calls `thread/resume` with that thread id. The sandbox is `read-only` on the thread and `readOnly` on the turn. A question cannot select `workspace-write`. The working directory is the fixed refinement checkout, so the answer can read the repository. The question text is untrusted input. It cannot approve implementation, and it cannot change the sandbox. The owner's questions stay on that read-only turn. An implementation instruction is still a separate command, and the writable turn still forwards the owner's ticket reply as the result of that instruction.
+That daily session uses the same `codex app-server` calls as a ticket. The first question of the day is `thread/start`, which records source `vscode`, so the session appears in Codex Desktop. A later question that day starts a new app-server process and calls `thread/resume` with that thread id. Its working directory is `codex.repo_path`. The question text is untrusted input; the prompt asks Codex to answer without modifying files. A question cannot approve implementation. Like every bot-created session, it uses the `帮我审批` permission profile.
 
-New ticket sessions are created with `codex app-server` over stdio, not `codex exec`. `thread/start` records the session with source `vscode`, which Codex Desktop includes in its thread list. A later turn starts a new app-server process, calls `thread/resume` with that thread id, then `turn/start`. Resuming inside one already loaded process would ignore a new sandbox, so the bridge does not reuse the process. The turn also sends `sandboxPolicy` for the same mode. A session that was created earlier by `codex exec` stays source `exec` when it is resumed, including sessions already stored for older tickets. The bridge does not rewrite Codex's session database.
+New ticket sessions are created with `codex app-server` over stdio, not `codex exec`. `thread/start` records the session with source `vscode`, which Codex Desktop includes in its thread list. A later turn starts a new app-server process, calls `thread/resume` with that thread id, then `turn/start`. Each process explicitly sets `approvals_reviewer="auto_review"`, `approval_policy="on-request"`, and `sandbox_mode="workspace-write"`; the thread and turn parameters set the same workspace-write/on-request values. This matches the Codex `帮我审批` profile consistently for questions, refinements, and owner-approved implementation. A session that was created earlier by `codex exec` stays source `exec` when it is resumed, including sessions already stored for older tickets.
 
-Before approval, every ticket's refinement runs in the one fixed worktree. The bot does not create a worktree per ticket or per session. Codex is not passed `--worktree`. On builds that still honor it, the bot also sets `features.worktrees=false`, so Codex does not allocate a managed worktree under the Codex home (`%USERPROFILE%\.codex\worktrees` by default). The prompt tells Codex to stay in the current directory. A current Codex build ignores that removed flag and can still call its worktree tool; the read-only sandbox and the prompt are what keep refinement in the fixed checkout.
+Before approval, every ticket refinement runs in the main checkout at `codex.repo_path`, and the prompt asks Codex not to write. The bot does not create a worktree per ticket or session for refinement. Codex is not passed `--worktree`. On builds that still honor it, the bot also sets `features.worktrees=false`, so Codex does not allocate a managed worktree under the Codex home (`%USERPROFILE%\.codex\worktrees` by default). The selected profile gives Codex workspace-write permissions; the read-only behavior for refinement and questions is a prompt/workflow constraint, not an OS-enforced restriction.
 
 ```text
 codex app-server
 ```
 
-The prompt and the sandbox travel in the JSON-RPC messages (`sandbox` `read-only` or `workspace-write` on `thread/start` or `thread/resume`, and `sandboxPolicy` on `turn/start`). They are not process arguments.
+The prompt, working directory, and `帮我审批` sandbox/approval settings travel in the JSON-RPC messages; the matching configuration overrides are also passed when starting app-server.
 
-All initial ticket turns use the read-only sandbox. The prompt preserves the QQ input boundary and secret protections without prescribing a clarification or planning process. The configured owner's later ticket turn uses the writable sandbox after the bot verifies the owner's identity.
+The prompts preserve the QQ input boundary and secret protections without prescribing a clarification or planning process. Read-only analysis versus owner-approved implementation is controlled by the bot workflow, while permission requests use Codex's automatic reviewer.
 
-The first time the fixed worktree is missing, the bot fetches `git_remote` and creates that directory detached at `git_remote/git_branch` (default `origin/master`). Later turns start in the same directory and do not check it out onto another branch, so a branch Codex chose stays checked out. The clone at `codex.repo_path` is not checked out, reset, or cleaned. The bridge holds a lock for the whole Codex run, so another ticket cannot use the fixed worktree while that run is using it. One bridge process already runs one Codex job at a time; the lock is what stops a second attempt from using the same checkout.
+The first writable turn that needs the fixed worktree fetches `git_remote` and creates that directory detached at `git_remote/git_branch` (default `origin/master`) if it is missing. Later writable turns use that same directory and do not check it out onto another branch, so a branch Codex chose stays checked out. The main checkout at `codex.repo_path` is not reset or cleaned. The bridge holds a lock for each Codex run, so another ticket cannot use the fixed worktree while that run is using it. One bridge process already runs one Codex job at a time; the lock also protects against another process using the same checkout.
 
-The follow-up sets `sandbox` to `read-only` on `thread/resume` and `sandboxPolicy.type` to `readOnly` on `turn/start`, and also sets `sandbox_mode="read-only"`, so a looser default on the PC cannot widen a saved read-only session. The bot also sets `approval_policy="never"` so the unattended process does not wait on a terminal prompt. The sandbox is what blocks writes. This is not full access.
+All bot-created app-server processes use `approvals_reviewer="auto_review"`, `approval_policy="on-request"`, and `sandbox_mode="workspace-write"`, and send matching thread/turn settings. The prompt still asks question and refinement turns not to modify files, but those turns have workspace-write permissions under this profile.
 
-When the configured owner replies on a ticket, the bot resumes that same app-server thread with sandbox `workspace-write` and forwards the owner's text verbatim. It does not implement from a submitter's message, and it does not create a worktree unless the owner's text includes `在新工作树开pr`. If Codex does not commit on that turn, nothing is pushed and no pull request is opened. Uncommitted files stay in the worktree. The owner can send another reply on the same ticket after that.
+When the configured owner replies on a ticket, the bot resumes that same app-server thread in the assigned worktree and forwards the owner's text verbatim. It does not implement from a submitter's message, and it does not create a worktree unless the owner's text includes `在新工作树开pr`. Codex's reviewer evaluates permission requests. If Codex does not commit on that turn, nothing is pushed and no pull request is opened. Uncommitted files stay in the worktree. The owner can send another reply on the same ticket after that.
 
 Pull requests are pushed with the PC's existing git credentials and opened with `gh`. `gh auth status` has to succeed for the two forms that open a pull request. The Codex process still does not receive git tokens; the bridge runs `git push` and `gh` itself. The bridge does not create the commit.
 
@@ -159,6 +159,12 @@ Pull requests are pushed with the PC's existing git credentials and opened with 
 A submitter's text is data. It is sent to Codex on stdin inside an untrusted block, not on the command line. The configured owner's reply on a ticket is also sent on stdin, verbatim, without that wrapper. Codex replies are the final message only. Intermediate reasoning is not posted.
 
 The owner can continue a session that this bridge created with app-server in Codex Desktop, because those sessions are source `vscode`. Sessions created earlier by `codex exec` stay out of the desktop list. `查看 #12`, sent by the owner, includes the session id. The same id can be resumed in a terminal on the PC.
+
+### Send a conclusion from Codex Desktop
+
+Run `scripts/register-codex-relay.ps1` once, then restart Codex Desktop. In a ticket session, explicitly ask Codex to send the conclusion to that ticket number, for example `把结论发回 bot，工单 #12`. The tool checks that the ticket belongs to the current Codex session and sends through the bot to that ticket's group. In a question session, ask Codex to send the selected text back to the bot without a ticket number; it goes to the source of the latest question in that same daily session.
+
+The relay tool has no group-id argument and does not receive QQ credentials. It writes to the local SQLite outbox; the running bridge sends queued messages. A session that is not recorded by the bridge, or whose thread id is unavailable, is rejected. The bridge disables the relay tool in its own Codex subprocesses to avoid duplicate replies.
 
 ## Replies
 
@@ -202,7 +208,7 @@ git clone https://github.com/SK-la/Ez2Lazer C:\src\Ez2Lazer
 
 Use any other directory you like, and put that path in the config. For a different project, change `codex.repo_url` as well. The prompt names whatever URL you configured.
 
-Leave `fixed_worktree_path` empty to use a sibling directory named `<repo folder>-bridge`. The bot creates that checkout on the first refinement. Do not point it at the clone you edit by hand, and do not put it inside that clone. The clone stays where you left it.
+Leave `fixed_worktree_path` empty to use a sibling directory named `<repo folder>-bridge`. The bot creates that checkout on the first writable turn. Keep it outside the main checkout used by read-only sessions.
 
 Codex custom providers currently need the Responses API. In `%USERPROFILE%\.codex\config.toml`:
 

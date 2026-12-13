@@ -1,9 +1,9 @@
 """Accept group messages and turn queued jobs into Codex requests.
 
-The service decides sandbox mode. A submitter's text stays read-only and is
-never copied into the Codex argument list. A reply from the configured owner
-on a ticket is forwarded verbatim on a writable turn. A question, including
-one from the owner, stays read-only and is not stored on a ticket.
+The service separates read-only-intent analysis from owner-approved
+implementation and selects the corresponding checkout. Codex permission and
+approval settings come from its own configuration. A submitter's text is
+never copied into the Codex argument list. A question is not stored on a ticket.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from qq_codex_bridge.parse import (
     parse_command,
 )
 from qq_codex_bridge.policy import can_append, can_approve, can_view, is_owner, owner_is_configured
-from qq_codex_bridge.prompts import implement_prompt, owner_prompt, question_prompt, refine_prompt
+from qq_codex_bridge.prompts import implement_prompt, owner_prompt, refine_prompt
 from qq_codex_bridge.replies import FileReply, chunk_bug_text, format_codex_reply, format_question_reply, ticket_label
 from qq_codex_bridge.store import Store, local_day, utc_now
 from qq_codex_bridge.textutil import normalize_message, one_line
@@ -44,6 +44,7 @@ _APPROVAL_EXAMPLES = (
     "批准 #12，在新工作树开pr"
 )
 _HELP = (
+    "指令前可加 /，也可省略。\n"
     "格式：【指令 正文】（指令与正文之间用空格分隔）。\n"
     "新开工单请写明类型和标题，例如：新功能 连打判定，改进 判定音效，或 bug 谱面偏移。\n"
     "工单初次处理保持只读，不改代码。原来的功能写法仍然有效：功能、功能需求、feature request、feature、feat、需求、fr。\n"
@@ -60,6 +61,7 @@ _HELP = (
     f"{_APPROVAL_EXAMPLES}"
 )
 _PRIVATE_HELP = (
+    "指令前可加 /，也可省略。\n"
     "格式：【指令 正文】（指令与正文之间用空格分隔）。\n"
     "私聊不会新开工单。新工单请在群里 @ 我，例如：新功能 连打判定，改进 判定音效，或 bug 谱面偏移。\n"
     "工单初次处理保持只读，不改代码。原来的功能写法仍然有效。\n"
@@ -377,7 +379,7 @@ class Bridge:
                 worktree_path=job.worktree_path,
                 base_sha=job.base_sha,
             )
-        return self.workspace.open_refine()
+        return self.workspace.open_readonly()
 
     def approve_from_pc(self, ticket_id: int, mode: str) -> str:
         ticket = self.store.get_ticket(ticket_id)
@@ -398,7 +400,7 @@ class Bridge:
                 ticket_id=None,
                 mode="read-only",
                 session_id=self.store.question_session_id(job.question_day),
-                prompt=question_prompt(job.question_text, repo_url=self.repo_url),
+                prompt=job.question_text,
                 cwd=cwd,
                 project_id=self.project_id,
                 thread_name=one_line(f"Questions {job.question_day}", limit=80),

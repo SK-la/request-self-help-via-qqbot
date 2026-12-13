@@ -2,9 +2,8 @@
 
 Each job starts a new process. ``thread/start`` opens a session Desktop can
 list (app-server records ``source=vscode``). ``thread/resume`` in that fresh
-process continues it. A resume inside an already loaded process would ignore
-a new sandbox, so this bridge never reuses a process. ``turn/start`` also
-sends ``sandboxPolicy`` for the same mode.
+process continues it. New threads and resumed turns use the same "approve for
+me" permission profile.
 
 The prompt is a JSON-RPC parameter on stdin. It is not a process argument.
 ``--worktree`` is never passed. ``features.worktrees=false`` is still set for
@@ -95,19 +94,11 @@ def _same_secret(value: str, qq_values: list[str]) -> bool:
 def build_codex_argv(
     *,
     binary: str,
-    mode: str,
-    session_id: str | None = None,
     model: str = "",
     provider_name: str = "",
     provider_base_url: str = "",
     api_key_env: str = "CODEX_API_KEY",
 ) -> list[str]:
-    if mode not in {"read-only", "workspace-write"}:
-        raise ValueError(f"unsupported sandbox mode: {mode}")
-    if session_id is not None and not _SESSION_ID.fullmatch(session_id):
-        raise ValueError("invalid Codex session id")
-    if mode == "workspace-write" and not session_id:
-        raise ValueError("writable runs must resume an existing session")
     argv = [
         binary,
         "-c",
@@ -115,9 +106,13 @@ def build_codex_argv(
         "-c",
         "features.worktrees=false",
         "-c",
-        'approval_policy="never"',
+        "mcp_servers.qqbot_relay.enabled=false",
         "-c",
-        f'sandbox_mode="{mode}"',
+        'approvals_reviewer="auto_review"',
+        "-c",
+        'approval_policy="on-request"',
+        "-c",
+        'sandbox_mode="workspace-write"',
     ]
     argv.extend(
         _provider_args(
@@ -209,12 +204,12 @@ class CodexCliRunner:
             raise CodexUnavailable("configured Codex repository path is not available")
         if not Path(work_dir).is_dir():
             raise CodexUnavailable("Codex worktree path is not available")
+        if request.mode not in {"read-only", "workspace-write"}:
+            raise CodexFailed(f"unsupported Codex request mode: {request.mode}")
         if request.mode == "workspace-write" and not request.session_id:
             raise CodexFailed("refusing to open a writable Codex session without a resume id")
         argv = build_codex_argv(
             binary=self.binary,
-            mode=request.mode,
-            session_id=request.session_id,
             model=self.model,
             provider_name=self.provider_name,
             provider_base_url=self.provider_base_url,
@@ -288,7 +283,6 @@ class CodexCliRunner:
             return
         argv = build_codex_argv(
             binary=self.binary,
-            mode="read-only",
             model=self.model,
             provider_name=self.provider_name,
             provider_base_url=self.provider_base_url,
@@ -366,9 +360,9 @@ def _exchange(
             "params": _turn_params(
                 thread_id=session_id,
                 prompt=request.prompt,
-                mode=request.mode,
                 work_dir=work_dir,
                 model=model,
+                mode=request.mode,
             ),
         },
     )
@@ -568,8 +562,8 @@ def _thread_params(
 ) -> dict:
     params = {
         "cwd": work_dir,
-        "approvalPolicy": "never",
-        "sandbox": request.mode,
+        "approvalPolicy": "on-request",
+        "sandbox": "read-only" if request.mode == "read-only" else "workspace-write",
     }
     if request.session_id:
         params["threadId"] = request.session_id
@@ -583,23 +577,22 @@ def _thread_params(
     return params
 
 
-def _turn_params(*, thread_id: str, prompt: str, mode: str, work_dir: str, model: str) -> dict:
+def _turn_params(*, thread_id: str, prompt: str, work_dir: str, model: str, mode: str) -> dict:
+    sandbox_policy = (
+        {"type": "readOnly"}
+        if mode == "read-only"
+        else {"type": "workspaceWrite", "writableRoots": [work_dir]}
+    )
     params = {
         "threadId": thread_id,
         "input": [{"type": "text", "text": prompt}],
         "cwd": work_dir,
-        "approvalPolicy": "never",
-        "sandboxPolicy": _sandbox_policy(mode, work_dir),
+        "approvalPolicy": "on-request",
+        "sandboxPolicy": sandbox_policy,
     }
     if model:
         params["model"] = model
     return params
-
-
-def _sandbox_policy(mode: str, work_dir: str) -> dict:
-    if mode == "read-only":
-        return {"type": "readOnly"}
-    return {"type": "workspaceWrite", "writableRoots": [work_dir]}
 
 
 def _thread_id(result: dict) -> str | None:

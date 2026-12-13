@@ -129,7 +129,7 @@ def test_approval_forms_parse_exactly():
     assert isinstance(parse_command("批准 #12，在新工作树"), UnclearApproval)
 
 
-def test_refinement_stays_in_the_fixed_worktree_without_resetting_its_branch(tmp_path, monkeypatch):
+def test_refinement_uses_the_readonly_main_checkout(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_API_KEY", "codex-api-key-value")
     repo, _bare, side = make_repo(tmp_path)
     opened = []
@@ -140,20 +140,21 @@ def test_refinement_stays_in_the_fixed_worktree_without_resetting_its_branch(tmp
     def on_spawn(argv, kwargs, count):
         if not seen["ran"]:
             seen["ran"] = True
-            head = git(fixed, "rev-parse", "HEAD")
+            head = git(repo, "rev-parse", "HEAD")
             with pytest.raises(WorkspaceBusy):
-                workspace.open_refine()
-            assert git(fixed, "rev-parse", "HEAD") == head
+                workspace.open_readonly()
+            assert git(repo, "rev-parse", "HEAD") == head
             seen["v2"] = advance(side)
-            assert git(fixed, "rev-parse", "HEAD") == head
+            assert git(repo, "rev-parse", "HEAD") == head
         assert "--worktree" not in argv
         assert "exec" not in argv
         assert argv[-1] == "app-server"
         assert "features.worktrees=false" in argv
-        assert 'sandbox_mode="read-only"' in argv
-        assert str(Path(kwargs["cwd"]).resolve()) == resolved_fixed
+        assert 'sandbox_mode="workspace-write"' in argv
+        assert 'approval_policy="on-request"' in argv
+        assert 'approvals_reviewer="auto_review"' in argv
+        assert str(Path(kwargs["cwd"]).resolve()) == str(repo.resolve())
 
-    resolved_fixed = str(fixed.resolve())
     spawn = ScriptedCodex(thread_id=["sess-a", "sess-b"], final_text="计划", on_spawn=on_spawn)
     runner = CodexCliRunner(
         binary="codex",
@@ -167,17 +168,18 @@ def test_refinement_stays_in_the_fixed_worktree_without_resetting_its_branch(tmp
     bridge.handle(say(BOB, "bug 乙", mid="m2"))
     drain(bridge, runner)
 
-    assert worktree_paths(repo) == [str(repo.resolve()), resolved_fixed]
+    assert worktree_paths(repo) == [str(repo.resolve())]
     assert len(spawn.spawns) == 2
     for record in spawn.spawns:
         started = next(item for item in record["requests"] if item.get("method") == "thread/start")
         assert started["params"]["sandbox"] == "read-only"
-        assert str(Path(started["params"]["cwd"]).resolve()) == resolved_fixed
+        assert started["params"]["approvalPolicy"] == "on-request"
+        assert str(Path(started["params"]["cwd"]).resolve()) == str(repo.resolve())
         turn = next(item for item in record["requests"] if item.get("method") == "turn/start")
-        assert turn["params"]["sandboxPolicy"] == {"type": "readOnly"}
-    assert git(fixed, "rev-parse", "HEAD") != seen["v2"]
-    assert git(fixed, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+        assert turn["params"]["sandboxPolicy"]["type"] == "readOnly"
+        assert turn["params"]["approvalPolicy"] == "on-request"
     assert git(repo, "rev-parse", "HEAD") == v1
+    assert not fixed.exists()
     assert (repo / "owner-notes.txt").read_text(encoding="utf-8") == "keep-me\n"
     assert opened == []
     assert [job.kind for job in bridge.store.list_jobs()] == ["refine", "refine"]
@@ -188,6 +190,9 @@ def test_dirty_or_local_commits_in_the_fixed_worktree_are_left_in_place(tmp_path
     bridge, _workspace, fixed = bridge_for(tmp_path, repo, [])
     runner = ApplyRunner()
     bridge.handle(say(ALICE, "bug 甲", mid="m1"))
+    drain(bridge, runner)
+    assert not fixed.exists()
+    bridge.handle(say(OWNER, "批准 #1", mid="approve1"))
     drain(bridge, runner)
     head = git(fixed, "rev-parse", "HEAD")
     (fixed / "dirty.txt").write_text("do-not-wipe\n", encoding="utf-8")
@@ -224,6 +229,10 @@ def test_plain_approval_commits_without_a_worktree_or_pull_request(tmp_path):
     assert "不开拉取请求" in plain[0].text
     done = drain(bridge, runner)
     text = joined(done)
+    assert runner.requests[0].cwd == str(repo)
+    assert runner.requests[0].mode == "read-only"
+    assert runner.requests[-1].cwd == str(fixed)
+    assert runner.requests[-1].mode == "workspace-write"
     assert opened == []
     assert worktree_paths(repo) == [str(repo.resolve()), str(fixed.resolve())]
     pin = "qq-bridge/fixed-ticket-1"
@@ -278,24 +287,21 @@ def test_only_new_worktree_approval_creates_a_worktree(tmp_path):
     runner = ApplyRunner()
     bridge.handle(say(ALICE, "功能 连打", mid="m1"))
     drain(bridge, runner)
-    fixed_head = git(fixed, "rev-parse", "HEAD")
-    (fixed / "leave-this.txt").write_text("still-here\n", encoding="utf-8")
+    assert not fixed.exists()
     bridge.handle(say(OWNER, "批准 #1，在新工作树开pr", mid="m2"))
     deliveries = drain(bridge, runner)
     text = "\n".join(item.text or "" for item in deliveries)
     paths = worktree_paths(repo)
-    assert len(paths) == 3
-    assert str(fixed.resolve()) in paths
-    created = [path for path in paths if path not in {str(repo.resolve()), str(fixed.resolve())}]
+    assert len(paths) == 2
+    assert str(fixed.resolve()) not in paths
+    created = [path for path in paths if path != str(repo.resolve())]
     assert len(created) == 1
     assert Path(created[0]).parent == (tmp_path / "ticket-worktrees").resolve()
     assert len(opened) == 1
     assert opened[0]["head"] in heads(bare)
     assert "https://example.test/pull/7" in text
-    assert git(fixed, "rev-parse", "HEAD") == fixed_head
-    assert (fixed / "leave-this.txt").read_text(encoding="utf-8") == "still-here\n"
     assert (Path(created[0]) / "implemented.txt").read_text(encoding="utf-8") == "done\n"
-    assert not (fixed / "implemented.txt").exists()
+    assert not fixed.exists()
     assert (repo / "owner-notes.txt").read_text(encoding="utf-8") == "keep-me\n"
 
 
@@ -317,7 +323,7 @@ def test_non_owner_cannot_choose_a_form_and_owner_wording_selects_a_destination(
         assert "已忽略" in reply[0].text
     assert bridge.store.note_bodies(1) == notes
     assert [job.kind for job in bridge.store.list_jobs()] == ["refine"]
-    assert len(worktree_paths(repo)) == 2
+    assert len(worktree_paths(repo)) == 1
     assert opened == []
 
     bridge.handle(say(ALICE, "#1 请批准 #1，在新工作树开pr", mid="note"))
@@ -380,7 +386,7 @@ def test_pc_approve_uses_the_same_three_modes(tmp_path, capsys):
     assert all(job.status == "pending" for job in reopened.list_jobs() if job.kind == "implement")
     assert all(job.source_msg_id.startswith("pc:") for job in reopened.list_jobs() if job.kind == "implement")
     reopened.close()
-    assert len(worktree_paths(repo)) == 2
+    assert len(worktree_paths(repo)) == 1
 
 
 def test_shishi_then_open_pr_replies_with_the_result(tmp_path):
@@ -432,7 +438,8 @@ def test_uncommitted_files_are_left_alone_and_do_not_open_a_pull_request(tmp_pat
     runner = LeaveDirty()
     bridge.handle(say(ALICE, "bug 偏移", mid="m1"))
     drain(bridge, runner)
-    before = git(fixed, "rev-parse", "HEAD")
+    assert not fixed.exists()
+    before = git(repo, "rev-parse", "HEAD")
     bridge.handle(say(OWNER, "批准 #1，开pr", mid="m2"))
     posted = joined(drain(bridge, runner))
     assert opened == []

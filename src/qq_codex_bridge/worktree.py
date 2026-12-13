@@ -1,10 +1,11 @@
-"""One fixed git worktree, plus a ticket worktree only when the owner asks for one.
+"""Read from the main checkout and write in one fixed git worktree.
 
-The main checkout at ``repo_path`` is never reset. The fixed worktree is created
-once, detached, when it is missing. Later turns stay in that directory and do
-not check out another branch, so a branch Codex chose is left in place. The
-bridge does not create commits. A lock is held for the whole Codex run so
-another ticket cannot use that worktree at the same time.
+Read-only sessions use ``repo_path``. Owner-approved implementation uses the
+fixed worktree, which is created once, detached, when it is missing. Later
+turns stay in that directory and do not check out another branch, so a branch
+Codex chose is left in place. The bridge does not create commits. A lock is
+held for the whole Codex run so another ticket cannot use the fixed worktree
+at the same time.
 
 Codex itself is not asked to create a worktree. The bridge starts ``codex app-server``
 and does not pass ``--worktree``. On builds that still honor it,
@@ -125,11 +126,11 @@ class GitWorkspace:
         self._open_pr = open_pr or self._gh_pr
         self._lock_path = Path(self.fixed_worktree_path + ".lock")
 
-    def open_refine(self) -> Checkout:
+    def open_readonly(self) -> Checkout:
         lock = self._acquire()
         try:
             self._assert_layout()
-            cwd = self._ensure_fixed_directory()
+            cwd = Path(self.repo_path)
             return Checkout(
                 cwd=str(cwd),
                 mode="refine",

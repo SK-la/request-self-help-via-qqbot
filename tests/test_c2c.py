@@ -63,7 +63,7 @@ def test_owner_private_chat_uses_the_same_commands(tmp_path):
     assert "session-2" in viewed[0].text
 
     help_reply = bridge.handle(c2c(OWNER, "帮助", mid="help"))
-    assert help_reply[0].text.startswith("格式：【指令 正文】（指令与正文之间用空格分隔）。")
+    assert help_reply[0].text.startswith("指令前可加 /，也可省略。")
     assert "批准 #12，开pr" in help_reply[0].text
     assert "批准 #12，在新工作树开pr" in help_reply[0].text
     assert "新功能" in help_reply[0].text
